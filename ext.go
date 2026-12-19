@@ -5,14 +5,15 @@
 //
 //	Opening        Open, OpenWithOptions, OpenWithSize, OpenFile, OpenFileWithOptions
 //	Navigating     GetRootDirectory, Open, OpenPath, ListDir, ListDirEx, WalkDir,
-//	               WalkDirWithInode
+//	               WalkDirWithInode, WalkDirWithOptions (WalkOptions, SkipReason)
 //	Naming         PathFor, BuildPathIndex, PathIndex.PathFor  (see path.go)
 //	Journal        ListJournalTransactions, JournalBlockCopies,
 //	               JournalInodeVersions, BuildJournalIndex  (see journal.go,
 //	               journalindex.go)
 //	Reading        File.Read, File.ReadAt, File.ReadAll, ReadFile, File.ReadLink
 //	Locating       Extents, DataRuns, MetadataBlocks  (see extent.go)
-//	Metadata       ReadInode, Inode.Timestamps, GetXAttrs  (see inode.go, xattr.go)
+//	Metadata       ReadInode, ReadInodeState, Inode.Timestamps, GetXAttrs  (see
+//	               inode.go, xattr.go)
 //	Deleted data   DeletedEntries, ScanDeleted, OrphanInodes, ScanDirSlack
 //	Allocation     InodeAllocated, BlockAllocated, InodeBitmap, BlockBitmap
 //	Diagnostics    Warnings, CheckRequiredFeatures, Superblock, GroupDescriptors

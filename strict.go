@@ -165,11 +165,7 @@ func (fs *FS) strictCheckDirBlocks(inode Inode, data []byte, exts []Extent) erro
 // dirRecLen decodes the first record length of a directory block, which a
 // 64 KiB block cannot hold in 16 bits (ext4_rec_len_from_disk).
 func dirRecLen(blk []byte, bs int) int {
-	n := int(le16(blk, 4))
-	if bs >= 1<<16 && (n == 0 || n == 0xFFFF) {
-		return bs
-	}
-	return n
+	return recLenFromDisk(le16(blk, 4), bs)
 }
 
 // dirPhysicalBlock locates a directory's logical block in its map for an

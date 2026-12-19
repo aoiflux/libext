@@ -52,28 +52,41 @@ type Options struct {
 	//     rather than extents or inline data on a filesystem with the extents
 	//     feature. A filesystem converted from ext3 legitimately keeps such
 	//     inodes, so Strict rejects it
-	//   - a directory a walk could not list, which outside Strict is a warning
-	//     the walk carries on past
+	//   - anything a walk would otherwise leave out, which outside Strict and
+	//     StopOnReadError is a warning the walk carries on past
 	//
 	// A failed check returns a *StrictError, which wraps ErrStrict, and
-	// ErrChecksumMismatch as well when the check is a checksum. The two read
-	// failures above, an entry whose inode cannot be read and a directory that
-	// cannot be listed, instead end the walk with the read error itself, which
-	// is not a *StrictError. Strict changes nothing for a caller that does not
-	// set it. It is meant for verifying images, not for recovering data from
-	// damaged ones: leave it off for that.
+	// ErrChecksumMismatch as well when the check is a checksum. A walk that
+	// stops on an omission instead returns an error naming the path and
+	// wrapping the cause, as StopOnReadError describes; it is a *StrictError
+	// only when the cause is. Strict changes nothing for a caller that does
+	// not set it. It is meant for verifying images, not for recovering data
+	// from damaged ones: leave it off for that.
 	Strict bool
 
-	// StopOnReadError makes a directory that cannot be listed end a WalkDir
-	// and return the underlying error. By default such a directory is reported
-	// - its own record is real evidence whether or not what it points at
-	// survives - a WarnDegradedRead names its inode, its path and the error,
-	// and the walk continues with its siblings, which is what BuildPathIndex
-	// already does over the same listing call.
+	// StopOnReadError makes every walk on the volume - WalkDir and its
+	// variants - fail rather than leave anything out. A walk that returns nil
+	// with it set delivered every live entry beneath its start. It stops on:
+	//
+	//   - a directory that cannot be listed, or only in part: a malformed
+	//     record, including one Permissive steps over
+	//   - an entry whose inode cannot be read
+	//   - a directory nested past the walk's cap of 4096 levels
+	//
+	// and returns an error naming the path and wrapping the cause. A directory
+	// reached a second time is not among them: its contents were walked the
+	// first time, so nothing is missing.
+	//
+	// By default each of these is reported and the walk goes on - an entry's
+	// own record is real evidence whether or not what it points at survives -
+	// with a WarnDegradedRead naming the inode, the path and the error, which
+	// is what BuildPathIndex does over the same listing call.
+	// WalkOptions.OnSkip hands each one to a callback as well, and
+	// WalkOptions.StopOnReadError asks the same of a single walk.
 	//
 	// Options.Strict stops either way: a walk verifying an image must not pass
-	// over a directory it could not read. libfat and libxfat carry the same
-	// field, in their WalkOptions, with the same default.
+	// over what it could not read. libfat and libxfat carry the same field, in
+	// their WalkOptions, with the same default.
 	StopOnReadError bool
 
 	// MaxExtents caps the number of extent records parsed for a single inode.

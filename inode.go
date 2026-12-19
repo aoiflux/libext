@@ -4,6 +4,92 @@ import (
 	"fmt"
 )
 
+// InodeState says whether an inode slot holds a live file.
+type InodeState uint8
+
+const (
+	// InodeStateUnreadable: the state could not be established. The error
+	// says why: the number is out of range (ErrInvalidInode), the inode or
+	// its group's bitmap could not be read, or the two disagree. It is the
+	// zero value, so a state read without checking the error is never taken
+	// for an answer.
+	InodeStateUnreadable InodeState = iota
+
+	// InodeStateInUse: the bitmap marks the slot allocated and the inode has
+	// at least one link. The returned Inode carries its Generation.
+	InodeStateInUse
+
+	// InodeStateFree: the bitmap marks the slot free, or the inode has no
+	// links left. The returned Inode is whatever the table holds - a previous
+	// occupant's metadata, or nothing - and must not be read as a live file.
+	InodeStateFree
+)
+
+func (s InodeState) String() string {
+	switch s {
+	case InodeStateInUse:
+		return "in-use"
+	case InodeStateFree:
+		return "free"
+	default:
+		return "unreadable"
+	}
+}
+
+// ReadInodeState reads an inode and says whether it is in use, free, or
+// cannot be told.
+//
+// It exists for a caller comparing two states of a volume, who must tell a
+// file that is gone from one whose directory could not be read. ReadInode
+// cannot answer that: a free slot reads without error.
+//
+// Free is decided by links rather than by deletion time. The orphan list keeps
+// the next orphan's number in i_dtime, so its last member has neither links nor
+// a deletion time, and the kernel (ext4_iget) and e2fsck both treat an inode
+// without links as not live.
+func (fs *FS) ReadInodeState(inodeNum uint32) (Inode, InodeState, error) {
+	allocated, err := fs.InodeAllocated(inodeNum)
+	if err != nil {
+		return Inode{}, InodeStateUnreadable, err
+	}
+	inode, rerr := fs.ReadInode(inodeNum)
+	if !allocated {
+		// The bitmap settles a free slot. What the table holds there is a past
+		// occupant or nothing at all, so a table that cannot be read changes
+		// nothing about the answer.
+		if rerr != nil {
+			return Inode{}, InodeStateFree, nil
+		}
+		// Unless the slot says otherwise: still linked, never deleted, and in
+		// the part of the table that has been written, so not leftover bytes.
+		// One of the two is wrong, and nothing here says which.
+		if inode.LinksCount > 0 && inode.DtimeRaw == 0 && fs.inodeSlotWritten(inodeNum) {
+			return inode, InodeStateUnreadable, fmt.Errorf(
+				"%w: inode %d is free in the bitmap but linked and not deleted in the table",
+				ErrUnsupportedLayout, inodeNum)
+		}
+		return inode, InodeStateFree, nil
+	}
+	if rerr != nil {
+		return Inode{}, InodeStateUnreadable, rerr
+	}
+	if inode.LinksCount == 0 {
+		return inode, InodeStateFree, nil
+	}
+	return inode, InodeStateInUse, nil
+}
+
+// inodeSlotWritten reports whether an inode's slot lies in the part of its
+// group's table that has been initialised. A slot past it holds whatever the
+// disk held before, so it says nothing about the inode.
+func (fs *FS) inodeSlotWritten(inodeNum uint32) bool {
+	gd, err := fs.group((inodeNum - 1) / fs.sb.InodesPerGroup)
+	if err != nil {
+		return false
+	}
+	return (inodeNum-1)%fs.sb.InodesPerGroup < fs.usableInodesInGroup(gd)
+}
+
 func (fs *FS) ReadInode(inodeNum uint32) (Inode, error) {
 	raw, err := fs.readInodeRaw(inodeNum)
 	if err != nil {

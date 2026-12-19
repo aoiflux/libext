@@ -213,6 +213,10 @@ func TestStrictRejectsMissingTails(t *testing.T) {
 		img := bytes.Clone(base)
 		tail := int(manyExts[0].PhysicalBlock+1)*1024 - DirTailSize
 		clear(img[tail : tail+DirTailSize])
+		// Left as an empty record rather than as zeros: a zero record length is
+		// damage to every reader, and this case is about a block that is sound
+		// but carries no tail.
+		binary.LittleEndian.PutUint16(img[tail+4:], DirTailSize)
 
 		_, err := openCsumImage(t, img, Options{Strict: true}).ListDir(many.Number)
 		assertStrict(t, err, StrictDirTail, false)

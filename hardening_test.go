@@ -630,19 +630,23 @@ func TestParseDirEntriesResynchronisesWhenPermissive(t *testing.T) {
 	}
 }
 
-func TestParseDirEntriesStopsAtZeroRecordLength(t *testing.T) {
-	// A zero record length terminates the stream; it is a truncated tail, not
-	// damage, and must not be reported as an error.
+func TestParseDirEntriesRejectsZeroRecordLength(t *testing.T) {
+	// This used to pin the opposite: a zero record length read as the end of
+	// the stream. But a valid directory has no such record - every block is
+	// covered end to end by record lengths, and e2fsck and the kernel's
+	// ext4_check_dir_entry both reject one shorter than a header. The zeros
+	// came from a hole or a short block map, and taking them for the end lost
+	// every record after them without a word. EXT-4.
 	fs := &FS{sb: Superblock{FeatureIncompat: IncompatFiletype}}
 
 	data := append(dirent(1, 12, 1, "a"), make([]byte, 16)...)
 
 	entries, err := fs.parseDirEntries(data)
-	if err != nil {
-		t.Fatalf("zero-length record reported as damage: %v", err)
+	if !errors.Is(err, ErrUnsupportedLayout) {
+		t.Fatalf("zero-length record: error = %v, want one wrapping ErrUnsupportedLayout", err)
 	}
 	if len(entries) != 1 || entries[0].Name != "a" {
-		t.Errorf("entries = %+v, want a single entry \"a\"", entries)
+		t.Errorf("entries = %+v, want the single entry \"a\" read before the fault", entries)
 	}
 }
 

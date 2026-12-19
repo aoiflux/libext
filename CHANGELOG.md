@@ -1,5 +1,124 @@
 # Changelog
 
+## v0.5.0
+
+A walk now makes a promise a caller can build on. With `StopOnReadError` set,
+either in `Options` for every walk on the volume or in the new `WalkOptions` for
+a single walk, a walk that returns nil has delivered every live entry beneath its
+start. Anything it would otherwise leave out ends the walk with an error that
+names the path and wraps the cause. That covers a directory it cannot read, a
+listing cut short by a malformed record (including one `Permissive` steps over),
+an entry whose inode cannot be read, and a directory nested past the 4096-level
+cap. Without the option, `WalkOptions.OnSkip` is told of each such omission
+exactly once, with the path, the entry, a typed `SkipReason` and the error, and
+the walk carries on. A directory reached a second time is reported as
+`SkipRevisit` and never stops a walk, because nothing is missing.
+
+### Fixed
+
+- **EXT-1: an entry whose inode could not be read slipped past
+  `StopOnReadError`.** The walk handed the entry to its callback with a zero
+  `Inode` and no `Generation`. If the entry was a directory, the walk never
+  entered it. It recorded no warning and returned nil, so a walk asked to stop
+  on read errors could lose a whole subtree. Such a walk now fails with an
+  error naming the path and wrapping the read error (`ErrInvalidInode` for a
+  number past the inode table). Without the option, the entry is still
+  delivered and a `WarnDegradedRead` now names it.
+- **EXT-2: a directory past the depth cap was skipped under
+  `StopOnReadError`.** The walk warned and returned nil. It now fails with an
+  error wrapping `ErrUnsupportedLayout`. The cap is still 4096 levels.
+- **EXT-4: a zero record length silently ended a directory.** Without
+  `Permissive`, a record whose length field was zero was taken for the end of
+  the directory. Every record after it, in the same block or any later one,
+  was lost with no error and no warning. A valid directory never has such a
+  record, because record lengths tile every block, and e2fsck and the kernel's
+  `ext4_check_dir_entry` both reject it. It is now a malformed record like any
+  other: the listing returns the entries before it, plus an error wrapping
+  `ErrUnsupportedLayout`. This applies to every listing call (`ListDir`,
+  `ListDirEx`, `File.ReadDir`, `LookupPath`, `OpenPath`, an uncached
+  `PathFor`, `EnhancedListDir`), and a walk under `StopOnReadError` now stops
+  on it. A hole in a directory's block map also reads as zeros, so it is
+  reported the same way. The kernel skips over such a hole, but libext cannot
+  tell a hole from a lost block, so it reports the hole rather than guess.
+- **EXT-6: damage that `Permissive` stepped over was invisible to a walk.**
+  `Permissive` resynchronises past a malformed record with only a warning, and
+  `ListDir` reports no error for it. A walk with `StopOnReadError` set
+  therefore returned nil over whatever the damage covered. A walk now sees the
+  first record that was stepped over. Under `StopOnReadError` it fails;
+  otherwise it reports `SkipPartialRead`. `ListDir` under `Permissive` still
+  returns nil, as `Permissive` promises.
+- **EXT-7: record lengths on 64 KiB-block filesystems.** On such a volume, a
+  record spanning a whole block cannot store its length in 16 bits, so ext4
+  writes 0xFFFF (or 0) instead. libext rejected 0xFFFF as unaligned and read 0
+  as the end of the directory. Lengths are now decoded as e2fsprogs'
+  `ext2fs_get_rec_len` decodes them, in listings and in `ScanDirSlack`.
+  Strict's directory-tail check already decoded the first record this way and
+  now shares the same code. `DirEntry.RecLen` remains the raw on-disk field.
+- **EXT-8: a record crossing a block boundary hid the records it covered.**
+  Only the end of the whole directory was checked, so a record whose length
+  ran into the next block was accepted. The parse then resumed partway through
+  that block and silently passed over every record before that point. The
+  kernel rejects this as a "directory entry overrun". A record must now end
+  within its block, or within the inline area for an inline directory;
+  otherwise it is a malformed record.
+
+EXT-1, EXT-2, EXT-4 and EXT-6 make `StopOnReadError` and `Strict` stop in more
+places than before. That is the promise the option always made, so it is
+listed here as a fix rather than placed behind a new option.
+
+### Changed
+
+- **A walk that stops on an omission names the path.** When `Strict` or
+  `StopOnReadError` ended a walk at a directory it could not list, the
+  listing's error used to come back bare. It now comes back as
+  `<path>: <error>`, wrapping the original, so `errors.Is` and `errors.As`
+  still match. A Strict check that fails on a listing, such as a directory
+  tail or a duplicate name, is wrapped the same way. The error for a malformed
+  directory record, from a walk or from `ListDir`, now begins with the
+  record's offset: `directory record at offset <n>: ...`.
+- **`BuildPathIndex` keeps the entries read before a malformed record.** It
+  used to drop any directory whose listing returned an error. With EXT-4, that
+  would have lost the paths that a zero record length used to leave in place.
+  For a malformed record, the index now keeps the entries before the fault,
+  still reports itself `Truncated`, and warns that the directory was read only
+  in part. A directory whose data cannot be read is still dropped.
+- `LibraryVersion`, recorded on every `EXTReport`, is now `v0.5.0`.
+
+### Added
+
+- **EXT-3: `WalkOptions`, `WalkDirWithOptions` and `WalkDirWithInodeOptions`.**
+  These add a per-walk `StopOnReadError` and an `OnSkip(path, entry, reason,
+  err) error` callback, in the shape `libfat` and `libxfat` share. `OnSkip`
+  runs once per omission, straight after the walk callback has received that
+  entry. Returning nil continues the walk; returning an error stops it, and
+  that error is returned unchanged. The callback belongs to the one walk, so
+  nothing accumulates on the `FS`, and there is no cap, no reset and no
+  cross-talk between concurrent walks. `Warnings` is unchanged. The start
+  directory, which the walk callback never receives, is reported as path `/`
+  with an entry built from its inode. A start directory that cannot be listed
+  can therefore now be seen at all; before, the walk returned nil and
+  delivered nothing.
+- `SkipReason`, with `SkipReadError`, `SkipPartialRead`, `SkipDepthLimit` and
+  `SkipRevisit`, whose names and string values are shared with `libfat` and
+  `libxfat`, and libext's own `SkipInodeUnreadable`. Each reason's doc comment
+  says what is still delivered.
+- **EXT-5: `SkipRevisit`.** A directory reached twice now has its own reason,
+  separate from damage. Nothing is missing, `err` is nil, and no option stops
+  on it. Its `WarnDegradedRead` is unchanged.
+- **`ReadInodeState`**, which reports an inode as `InodeStateInUse` (with its
+  `Generation`), `InodeStateFree` or `InodeStateUnreadable`. `ReadInode`
+  cannot make this distinction, because a free slot reads without error.
+  - Free: the inode bitmap marks the slot free, or the inode has no links. A
+    deletion time is not required, because the orphan list stores the next
+    orphan's number in `i_dtime`.
+  - Unreadable: the inode or its bitmap cannot be read, or the bitmap marks
+    the slot free while the written part of the table holds a linked,
+    undeleted inode.
+- `FuzzWalkSkipContract`. On mutated images it checks that `OnSkip` keeps its
+  ordering and error shape, and that a walk under `StopOnReadError` returns
+  nil only if a separate record scan finds every directory it entered
+  undamaged and fully delivered.
+
 ## v0.4.2
 
 ### Fixed

@@ -104,6 +104,11 @@ func TestPublicSurfaceCompiles(t *testing.T) {
 		// read it a second time.
 		_ func(uint32, func(string, libext.DirEntry, libext.Inode) error) error                  = fs.WalkDirWithInode
 		_ func(context.Context, uint32, func(string, libext.DirEntry, libext.Inode) error) error = fs.WalkDirWithInodeContext
+
+		// Per-walk options, in the shape libfat and libxfat share, so a caller
+		// walking all three handles skips with one callback.
+		_ func(context.Context, uint32, libext.WalkOptions, func(string, libext.DirEntry) error) error               = fs.WalkDirWithOptions
+		_ func(context.Context, uint32, libext.WalkOptions, func(string, libext.DirEntry, libext.Inode) error) error = fs.WalkDirWithInodeOptions
 	)
 
 	// --- naming --------------------------------------------------------------
@@ -116,8 +121,9 @@ func TestPublicSurfaceCompiles(t *testing.T) {
 
 	// --- inodes and content --------------------------------------------------
 	var (
-		_ func(uint32) (libext.Inode, error) = fs.ReadInode
-		_ func(uint32) ([]byte, error)       = fs.ReadFile
+		_ func(uint32) (libext.Inode, error)                    = fs.ReadInode
+		_ func(uint32) (libext.Inode, libext.InodeState, error) = fs.ReadInodeState
+		_ func(uint32) ([]byte, error)                          = fs.ReadFile
 	)
 
 	// --- block maps ----------------------------------------------------------
@@ -253,6 +259,10 @@ func TestPublicTypeFields(t *testing.T) {
 
 	var do libext.DirOptions
 	_, _ = do.WithInodeMetadata, do.IncludeDotEntries
+
+	var wo libext.WalkOptions
+	_ = wo.StopOnReadError
+	var _ func(string, libext.DirEntry, libext.SkipReason, error) error = wo.OnSkip
 
 	var gd libext.GroupDescriptor
 	_, _, _, _ = gd.Group, gd.BlockBitmapBlock, gd.InodeBitmapBlock, gd.InodeTableBlock
@@ -400,6 +410,29 @@ func TestPublicConstants(t *testing.T) {
 		libext.SeverityInfo, libext.SeverityWarning, libext.SeverityCritical,
 	} {
 		_ = s
+	}
+
+	// The string values are shared with libfat and libxfat, and a caller may
+	// log or match them, so they are pinned and not only the names.
+	for reason, want := range map[libext.SkipReason]string{
+		libext.SkipReadError:       "read-error",
+		libext.SkipPartialRead:     "partial-read",
+		libext.SkipDepthLimit:      "depth-limit",
+		libext.SkipRevisit:         "revisit",
+		libext.SkipInodeUnreadable: "inode-unreadable",
+	} {
+		if string(reason) != want {
+			t.Errorf("SkipReason %q, want %q", reason, want)
+		}
+	}
+
+	for _, s := range []libext.InodeState{
+		libext.InodeStateUnreadable, libext.InodeStateInUse, libext.InodeStateFree,
+	} {
+		_ = s.String()
+	}
+	if libext.InodeState(0) != libext.InodeStateUnreadable {
+		t.Error("the zero InodeState must be InodeStateUnreadable, so an unchecked read is never taken for an answer")
 	}
 
 	// Sentinel errors callers match on.

@@ -123,7 +123,7 @@ func (fs *FS) scanDirBlockSlack(dirInode uint32, block []byte, blockOffset int64
 	var out []DirSlackEntry
 
 	for off := 0; off+8 <= len(block); {
-		recLen := int(le16(block, off+4))
+		recLen := recLenFromDisk(le16(block, off+4), int(fs.sb.BlockSize))
 		if recLen < 8 || recLen%dirEntryAlign != 0 || off+recLen > len(block) {
 			break
 		}

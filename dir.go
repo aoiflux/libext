@@ -9,38 +9,49 @@ import (
 )
 
 func (fs *FS) ListDir(inodeNum uint32) ([]DirEntry, error) {
+	entries, err, _ := fs.listDir(inodeNum)
+	return entries, err
+}
+
+// listDir is ListDir that also returns stepped: the first malformed record
+// Options.Permissive resynchronised past. ListDir keeps quiet about it, because
+// Permissive promises a listing rather than an error; a walk reports it,
+// because a walk has to say what it left out.
+//
+// A malformed record comes back as a *dirRecordError, with the entries parsed
+// before it: those were read from this directory whether or not its tail
+// decoded. Any other error means the directory's data could not be read at all.
+func (fs *FS) listDir(inodeNum uint32) (entries []DirEntry, err error, stepped error) {
 	inode, err := fs.ReadInode(inodeNum)
 	if err != nil {
-		return nil, err
+		return nil, err, nil
 	}
 	if !inode.IsDirectory {
-		return nil, ErrNotDirectory
+		return nil, ErrNotDirectory, nil
 	}
 	data, exts, err := fs.readInodeDataMapped(inode)
 	if err != nil {
-		return nil, err
+		return nil, err, nil
 	}
-	// An inline directory uses a different layout: no "." or ".." records, and
-	// the first four bytes are the parent inode rather than a record header.
-	//
-	// Both paths stamp through the error rather than around it: a malformed record
-	// still yields the entries parsed before the fault, and those entries were read
-	// from this directory whether or not the tail of it decoded.
+	var fault error
 	if inode.HasInline {
-		entries, err := fs.inlineDirEntries(inode, data)
-		if err == nil {
-			err = fs.strictCheckNames(inodeNum, entries)
+		// An inline directory uses a different layout: no "." or ".." records,
+		// and the first four bytes are the parent inode rather than a record
+		// header.
+		entries, fault = fs.inlineDirEntries(inode, data)
+	} else {
+		if err := fs.strictCheckDirBlocks(inode, data, exts); err != nil {
+			return nil, err, nil
 		}
-		return stampParent(entries, inodeNum), err
+		entries, fault = fs.parseDirStream(data, int(fs.sb.BlockSize))
 	}
-	if err := fs.strictCheckDirBlocks(inode, data, exts); err != nil {
-		return nil, err
+	if fs.opts.Permissive {
+		stepped, fault = fault, nil
 	}
-	entries, err := fs.parseDirEntries(data)
-	if err == nil {
-		err = fs.strictCheckNames(inodeNum, entries)
+	if fault == nil {
+		fault = fs.strictCheckNames(inodeNum, entries)
 	}
-	return stampParent(entries, inodeNum), err
+	return stampParent(entries, inodeNum), fault, stepped
 }
 
 // stampParent records the directory each record was read from.
@@ -67,26 +78,58 @@ func DirRecLen(nameLen int) int {
 // used to resynchronise after a damaged record.
 const dirEntryAlign = 4
 
-// parseDirEntries walks a directory data stream.
-//
-// A malformed record no longer discards the whole directory: entries parsed
-// before the fault are always returned. In permissive mode the walk
-// resynchronises to the next 4-byte boundary and keeps going, which recovers the
-// records that follow damage in the middle of a block.
+// dirRecordError is a directory record that did not parse. It marks a listing
+// whose data was read but not wholly understood, which is a different thing for
+// a walk to report from a directory whose data could not be read at all.
+type dirRecordError struct {
+	off int // byte offset of the record within the directory's data
+	err error
+}
+
+func (e *dirRecordError) Error() string {
+	return fmt.Sprintf("directory record at offset %d: %v", e.off, e.err)
+}
+
+func (e *dirRecordError) Unwrap() error { return e.err }
+
+// parseDirEntries parses a block directory's data, returning the entries and,
+// unless Options.Permissive is set, the malformed record that ended the parse.
 func (fs *FS) parseDirEntries(data []byte) ([]DirEntry, error) {
+	entries, fault := fs.parseDirStream(data, int(fs.sb.BlockSize))
+	if fs.opts.Permissive {
+		return entries, nil
+	}
+	return entries, fault
+}
+
+// parseDirStream decodes the records in a directory's data, which comes in
+// units no record may cross: a block for a block directory, or the whole buffer
+// when unit is zero, as for an inline directory.
+//
+// It returns the entries decoded and the first malformed record, as a
+// *dirRecordError. Without Options.Permissive that record ends the parse, so
+// the entries are those before it. With Permissive the parser warns,
+// resynchronises to the next 4-byte boundary and goes on, which recovers the
+// records after damage in the middle of a block; the error still names the
+// first record it stepped over.
+func (fs *FS) parseDirStream(data []byte, unit int) ([]DirEntry, error) {
+	if unit <= 0 {
+		unit = len(data)
+	}
 	entries := make([]DirEntry, 0, 32)
 	hasFileType := (fs.sb.FeatureIncompat & IncompatFiletype) != 0
+	var first error
 
-	for off := 0; off+8 <= len(data); {
-		entry, recLen, err := parseDirEntryAt(data, off, hasFileType)
+	for off := 0; off+DirEntryHeaderSize <= len(data); {
+		end := min((off/unit+1)*unit, len(data))
+		entry, recLen, err := fs.parseDirEntryAt(data, off, end, hasFileType)
 		if err != nil {
-			// A zero record length is how a truncated tail presents; treat it as
-			// the end of the stream rather than as damage.
-			if errors.Is(err, errDirEntryEnd) && !fs.opts.Permissive {
-				return entries, nil
+			fault := &dirRecordError{off: off, err: err}
+			if first == nil {
+				first = fault
 			}
 			if !fs.opts.Permissive {
-				return entries, err
+				return entries, fault
 			}
 			fs.warn(WarnDegradedRead, "", fmt.Sprintf(
 				"directory record at offset %d is malformed (%v); resynchronising", off, err))
@@ -99,26 +142,58 @@ func (fs *FS) parseDirEntries(data []byte) ([]DirEntry, error) {
 		}
 		off += recLen
 	}
-	return entries, nil
+	return entries, first
 }
 
-// errDirEntryEnd marks a record length of zero, which terminates a stream.
-var errDirEntryEnd = errors.New("zero directory record length")
+const (
+	// dirRecLenMax is EXT4_MAX_REC_LEN, the length field's value for a record
+	// spanning a whole 64 KiB block.
+	dirRecLenMax = 0xFFFF
+	// dirRecLenWideBlock is the block size from which a whole-block record
+	// length no longer fits the 16-bit field, so the field needs decoding.
+	dirRecLenWideBlock = 1 << 16
+	// dirRecLenHighBits is where an encoded length keeps its bits 16 and 17:
+	// the low two bits, which an aligned length never uses.
+	dirRecLenHighBits = dirEntryAlign - 1
+)
 
-// parseDirEntryAt decodes the record at off and returns its on-disk length.
-func parseDirEntryAt(data []byte, off int, hasFileType bool) (DirEntry, int, error) {
-	inode := le32(data, off)
-	recLen := int(le16(data, off+4))
-	if recLen == 0 {
-		return DirEntry{}, 0, errDirEntryEnd
+// recLenFromDisk decodes a record length field as e2fsprogs'
+// ext2fs_get_rec_len does. Below 64 KiB blocks the field is the length.
+// From there on 0 and 0xFFFF mean the whole block, and the low two bits carry
+// the length's bits 16 and 17.
+func recLenFromDisk(raw uint16, blockSize int) int {
+	if blockSize < dirRecLenWideBlock {
+		return int(raw)
 	}
-	if recLen < 8 {
+	if raw == 0 || raw == dirRecLenMax {
+		return blockSize
+	}
+	return int(raw&^dirRecLenHighBits) | int(raw&dirRecLenHighBits)<<16
+}
+
+// parseDirEntryAt decodes the record at off, which must end by end, the close
+// of its block or of the data, and returns its length in the stream.
+//
+// A record never spans two blocks: the kernel rejects one that does as a
+// "directory entry overrun". Following its length across the boundary would
+// land mid-way through the next block and silently pass over the records there.
+func (fs *FS) parseDirEntryAt(data []byte, off, end int, hasFileType bool) (DirEntry, int, error) {
+	if off+DirEntryHeaderSize > end {
+		return DirEntry{}, 0, fmt.Errorf("%w: record header at %d crosses the block boundary at %d", ErrUnsupportedLayout, off, end)
+	}
+	inode := le32(data, off)
+	rawLen := le16(data, off+4)
+	recLen := recLenFromDisk(rawLen, int(fs.sb.BlockSize))
+	if recLen < DirEntryHeaderSize {
 		return DirEntry{}, 0, fmt.Errorf("%w: record length %d below minimum", ErrUnsupportedLayout, recLen)
 	}
 	if recLen%dirEntryAlign != 0 {
 		return DirEntry{}, 0, fmt.Errorf("%w: record length %d is not %d-byte aligned", ErrUnsupportedLayout, recLen, dirEntryAlign)
 	}
-	if off+recLen > len(data) {
+	if off+recLen > end {
+		if end < len(data) {
+			return DirEntry{}, 0, fmt.Errorf("%w: record at %d of length %d crosses the block boundary at %d", ErrUnsupportedLayout, off, recLen, end)
+		}
 		return DirEntry{}, 0, fmt.Errorf("%w: record at %d overruns %d bytes of directory data", ErrUnsupportedLayout, off, len(data))
 	}
 
@@ -138,7 +213,7 @@ func parseDirEntryAt(data []byte, off int, hasFileType bool) (DirEntry, int, err
 
 	return DirEntry{
 		Inode:       inode,
-		RecLen:      uint16(recLen),
+		RecLen:      rawLen,
 		NameLen:     nameLen,
 		FileType:    fileType,
 		Name:        string(data[off+8 : off+8+int(nameLen)]),
@@ -276,16 +351,24 @@ func (fs *FS) LookupPath(p string) (DirEntry, error) {
 // which hands over the whole parsed inode rather than a second read of it.
 //
 // The "." and ".." records are never reported. A directory reachable more than
-// once is walked once and warned about rather than followed again.
+// once is walked once and warned about rather than followed again; nothing is
+// missing, since its contents were walked the first time.
 //
-// A directory that cannot be listed does not end the walk. Its own record has
-// already been reported - it is real evidence whether or not what it points at
-// survives - a WarnDegradedRead names its inode, its path and the error, and
-// the walk continues with its siblings; where the listing yielded the records
-// read before the fault, those are reported too. Options.Strict ends the walk
-// instead, because a walk verifying an image must not pass over a directory it
-// could not read, and Options.StopOnReadError asks for the same without
-// Strict's other checks.
+// A directory that cannot be listed, or only in part, does not end the walk.
+// Its own record has already been reported - it is real evidence whether or
+// not what it points at survives - a WarnDegradedRead names its inode, its path
+// and the error, and the walk continues with its siblings; where the listing
+// yielded the records read before the fault, those are reported too. So it
+// goes for an entry whose inode cannot be read, which is reported from its
+// record alone and not entered, and for a directory nested past the walk's cap
+// of 4096 levels, which is reported but not entered. WalkDirWithOptions hands
+// each of these omissions to a callback as well.
+//
+// Options.Strict and Options.StopOnReadError end the walk at the first of them
+// instead, with an error naming the path and wrapping the cause, because a walk
+// verifying an image, or one whose output is compared against another, must
+// not pass over what it could not read. Neither stops on a directory reached
+// twice.
 //
 // A non-nil error from the callback ends the walk and is returned unchanged.
 func (fs *FS) WalkDir(startInode uint32, fn func(p string, entry DirEntry) error) error {
@@ -298,15 +381,7 @@ func (fs *FS) WalkDir(startInode uint32, fn func(p string, entry DirEntry) error
 // context stops it at the next checkpoint and returns the context's error.
 // Entries already handed to the callback are not retracted.
 func (fs *FS) WalkDirContext(ctx context.Context, startInode uint32, fn func(p string, entry DirEntry) error) error {
-	if ctx == nil {
-		return errors.New("context is nil")
-	}
-	if fn == nil {
-		return errors.New("walk callback is nil")
-	}
-	return fs.walkDir(ctx, startInode, func(p string, e DirEntry, _ Inode) error {
-		return fn(p, e)
-	})
+	return fs.WalkDirWithOptions(ctx, startInode, WalkOptions{}, fn)
 }
 
 // WalkDirWithInode is WalkDir with each child's parsed inode handed to the
@@ -334,19 +409,114 @@ func (fs *FS) WalkDirWithInode(startInode uint32, fn func(p string, entry DirEnt
 // WalkDirWithInodeContext is WalkDirWithInode with cancellation, on the same
 // terms as WalkDirContext.
 func (fs *FS) WalkDirWithInodeContext(ctx context.Context, startInode uint32, fn func(p string, entry DirEntry, inode Inode) error) error {
+	return fs.WalkDirWithInodeOptions(ctx, startInode, WalkOptions{}, fn)
+}
+
+// SkipReason says why a walk omitted part of the tree, or read part of it only
+// in part. It is passed to WalkOptions.OnSkip.
+//
+// The names and values are those of the sibling libfat and libxfat wherever the
+// meaning is shared, so a consumer walking all three maps them to its own
+// findings once. SkipInodeUnreadable is libext's own: neither FAT format keeps
+// an entry's metadata anywhere but in the record itself.
+type SkipReason string
+
+const (
+	// SkipReadError: a directory's data could not be read - its block map,
+	// extent tree, blocks or inline data failed. Nothing inside it is
+	// delivered. err is the read error.
+	SkipReadError SkipReason = "read-error"
+
+	// SkipPartialRead: a directory's data was read but a record in it did not
+	// parse - a zero or undersized length, a record crossing a block boundary,
+	// a name overrunning its record. OnSkip runs before any of the directory's
+	// entries; the entries before the fault are then delivered, and under
+	// Options.Permissive so are those resynchronisation recovered after it.
+	// err names the first fault's offset and wraps ErrUnsupportedLayout.
+	SkipPartialRead SkipReason = "partial-read"
+
+	// SkipDepthLimit: a directory deeper than the walk's cap of 4096 levels
+	// was delivered but not entered. Nothing inside it is delivered. err wraps
+	// ErrUnsupportedLayout.
+	SkipDepthLimit SkipReason = "depth-limit"
+
+	// SkipRevisit: a directory already entered was named again. A valid ext
+	// volume cannot produce this - a directory has exactly one parent - but
+	// nothing is missing: its contents were delivered under the path that
+	// reached it first. err is nil, and StopOnReadError does not stop on it.
+	SkipRevisit SkipReason = "revisit"
+
+	// SkipInodeUnreadable: an entry's inode could not be read. The entry was
+	// delivered with only its record's fields - Name, Inode, FileType,
+	// ParentInode - and, from WalkDirWithInodeOptions, the zero Inode, so its
+	// Generation is missing. If it names a directory, nothing beneath it is
+	// delivered. err is the read error.
+	SkipInodeUnreadable SkipReason = "inode-unreadable"
+)
+
+// WalkOptions configures one walk. The zero value walks exactly as
+// WalkDirContext does.
+type WalkOptions struct {
+	// StopOnReadError makes the walk fail rather than omit anything: every
+	// SkipReason except SkipRevisit ends it with an error that names the path
+	// and wraps the cause, and OnSkip is not called for that omission, since
+	// nothing was skipped. A walk that returns nil with this set delivered
+	// every live entry beneath its start.
+	//
+	// It adds to Options.StopOnReadError and Options.Strict, which apply to
+	// every walk on the volume: any one of the three stops the walk.
+	StopOnReadError bool
+
+	// OnSkip is called once for each omission, with the path, the entry the
+	// omission concerns, the reason, and the error behind it, which is nil
+	// only for SkipRevisit. Without it an omission is visible only as a
+	// WarnDegradedRead, whose path and error are text.
+	//
+	// For a child entry it runs straight after fn has received that same
+	// entry. For the start directory, which fn never receives, path is "/"
+	// and entry is built from the start inode: Name "/", ParentInode 0, and
+	// the inode's metadata.
+	//
+	// Returning nil continues the walk; returning an error stops it, and that
+	// error is returned unchanged, exactly as fn's own is. OnSkip belongs to
+	// this walk alone: nothing is recorded on the FS for it, so concurrent
+	// walks never see each other's skips. FS.Warnings still records a
+	// WarnDegradedRead for each skip, as it always has.
+	OnSkip func(path string, entry DirEntry, reason SkipReason, err error) error
+}
+
+// WalkDirWithOptions is WalkDirContext with per-walk options: set
+// WalkOptions.StopOnReadError to have this walk fail rather than omit anything,
+// or WalkOptions.OnSkip to hear about each omission and carry on.
+func (fs *FS) WalkDirWithOptions(ctx context.Context, startInode uint32, opts WalkOptions, fn func(p string, entry DirEntry) error) error {
 	if ctx == nil {
 		return errors.New("context is nil")
 	}
 	if fn == nil {
 		return errors.New("walk callback is nil")
 	}
-	return fs.walkDir(ctx, startInode, fn)
+	return fs.WalkDirWithInodeOptions(ctx, startInode, opts, func(p string, e DirEntry, _ Inode) error {
+		return fn(p, e)
+	})
 }
 
-// walkDir is the one traversal. Both exported callback shapes go through it, so
-// the cycle guard, the depth cap, the pacing of cancellation checks and the
-// order entries are reported in cannot drift apart between them.
-func (fs *FS) walkDir(ctx context.Context, startInode uint32, fn func(p string, entry DirEntry, inode Inode) error) error {
+// WalkDirWithInodeOptions is WalkDirWithInodeContext with per-walk options, on
+// the same terms as WalkDirWithOptions.
+func (fs *FS) WalkDirWithInodeOptions(ctx context.Context, startInode uint32, opts WalkOptions, fn func(p string, entry DirEntry, inode Inode) error) error {
+	if ctx == nil {
+		return errors.New("context is nil")
+	}
+	if fn == nil {
+		return errors.New("walk callback is nil")
+	}
+	return fs.walkDir(ctx, startInode, opts, fn)
+}
+
+// walkDir is the one traversal. Every exported walk goes through it, so the
+// cycle guard, the depth cap, the pacing of cancellation checks, the order
+// entries are reported in and what counts as an omission cannot drift apart
+// between them.
+func (fs *FS) walkDir(ctx context.Context, startInode uint32, opts WalkOptions, fn func(p string, entry DirEntry, inode Inode) error) error {
 	root, err := fs.ReadInode(startInode)
 	if err != nil {
 		return err
@@ -355,53 +525,85 @@ func (fs *FS) walkDir(ctx context.Context, startInode uint32, fn func(p string, 
 		return ErrNotDirectory
 	}
 	w := &dirWalk{
-		fs:  fs,
-		ctx: ctx,
-		fn:  fn,
+		fs:     fs,
+		ctx:    ctx,
+		fn:     fn,
+		stop:   fs.opts.Strict || fs.opts.StopOnReadError || opts.StopOnReadError,
+		onSkip: opts.OnSkip,
 		// The start is already entered, so a record pointing back at it is a
 		// cycle rather than a first arrival.
 		seen: map[uint32]bool{startInode: true},
 	}
-	return w.descend(startInode, "/", 0)
+	// The start has no record of its own - its name lives in its parent - so
+	// OnSkip is handed one built from its inode.
+	start := DirEntry{Inode: startInode, Name: "/", FileType: FileTypeDir}
+	applyInode(&start, root)
+	return w.descend(start, "/", 0)
 }
 
-// dirWalk carries the state one walk needs: the cancellation pacing counter and
-// the set of directories already entered.
+// dirWalk carries the state one walk needs: the cancellation pacing counter,
+// the set of directories already entered, and what to do about an omission.
 //
-// Both are walk-wide rather than per-directory. A per-directory counter would
-// almost never reach cancellationCheckInterval - most directories hold a
-// handful of entries - so a walk over a million small directories would never
-// observe a cancellation at all.
+// The first two are walk-wide rather than per-directory. A per-directory
+// counter would almost never reach cancellationCheckInterval - most directories
+// hold a handful of entries - so a walk over a million small directories would
+// never observe a cancellation at all.
 type dirWalk struct {
 	fs      *FS
 	ctx     context.Context
 	fn      func(p string, entry DirEntry, inode Inode) error
 	visited int
 	seen    map[uint32]bool
+
+	// stop makes every omission but a revisit end the walk with an error.
+	stop   bool
+	onSkip func(path string, entry DirEntry, reason SkipReason, err error) error
 }
 
-func (w *dirWalk) descend(inodeNum uint32, curPath string, depth int) error {
-	if depth > maxWalkDepth {
-		w.fs.warn(WarnDegradedRead, "", fmt.Sprintf(
-			"directory nesting at %s exceeds %d levels; not descending further", curPath, maxWalkDepth))
+// skip hands an omission to OnSkip, when the caller gave one.
+func (w *dirWalk) skip(p string, e DirEntry, reason SkipReason, err error) error {
+	if w.onSkip == nil {
 		return nil
 	}
-	entries, err := w.fs.ListDir(inodeNum)
+	return w.onSkip(p, e, reason, err)
+}
+
+// listingFault deals with a directory the walk could list only in part, or not
+// at all: err is the listing's error, stepped a record Options.Permissive
+// resynchronised past, which the listing does not count as one.
+//
+// One damaged directory must not discard every entry after it, in it and in
+// every ancestor, so unless the walk stops on omissions it is reported and the
+// walk goes on. buildPathIndex makes the same choice over the same listing.
+func (w *dirWalk) listingFault(self DirEntry, p string, err, stepped error) error {
+	fault := err
+	if fault == nil {
+		fault = stepped
+	}
+	if w.stop {
+		return fmt.Errorf("%s: %w", p, fault)
+	}
+	// Permissive has already warned about each record it stepped past.
 	if err != nil {
-		// Strict is verifying an image, so a directory it could not read ends
-		// the walk; StopOnReadError asks for the same without Strict's other
-		// checks. Otherwise the directory is warned about and the walk goes on
-		// with its siblings: one damaged directory must not discard every
-		// entry after it, in it, and in every ancestor. buildPathIndex makes
-		// the same choice over the same listing call.
-		if w.fs.opts.Strict || w.fs.opts.StopOnReadError {
-			return err
-		}
 		w.fs.warn(WarnDegradedRead, "", fmt.Sprintf(
 			"directory inode %d (at %s) is unreadable (%v); entries it could not read are not reported",
-			inodeNum, curPath, err))
-		// entries may still hold the records read before the fault: ListDir
-		// stamps through its error rather than around it, and those records
+			self.Inode, p, err))
+	}
+	reason := SkipReadError
+	var partial *dirRecordError
+	if errors.As(fault, &partial) {
+		reason = SkipPartialRead
+	}
+	return w.skip(p, self, reason, fault)
+}
+
+func (w *dirWalk) descend(self DirEntry, curPath string, depth int) error {
+	entries, err, stepped := w.fs.listDir(self.Inode)
+	if err != nil || stepped != nil {
+		if err := w.listingFault(self, curPath, err, stepped); err != nil {
+			return err
+		}
+		// entries may still hold the records read before the fault, which
 		// were read from this directory whichever way its tail decoded.
 		// Falling through reports them.
 	}
@@ -432,12 +634,15 @@ func (w *dirWalk) descend(inodeNum uint32, curPath string, depth int) error {
 		// cost. A read that fails still yields the callback the record's name,
 		// which is real evidence whether or not the inode behind it survives.
 		child, cerr := w.fs.ReadInode(e.Inode)
+		if cerr != nil && w.stop {
+			// Without its inode the entry has no generation and, if it is a
+			// directory, no contents: delivering it would hand over an
+			// incomplete identity and silently drop whatever lies beneath.
+			return fmt.Errorf("%s: %w", nextPath, cerr)
+		}
 		if w.fs.opts.Strict {
-			// Strict is for verifying an image, so a name whose inode cannot be
-			// read, or is not live, fails the walk rather than being reported.
-			if cerr != nil {
-				return fmt.Errorf("%s: %w", nextPath, cerr)
-			}
+			// Strict is for verifying an image, so a name whose inode is not
+			// live fails the walk rather than being reported.
 			if err := w.fs.strictCheckNamed(nextPath, child); err != nil {
 				return err
 			}
@@ -454,21 +659,50 @@ func (w *dirWalk) descend(inodeNum uint32, curPath string, depth int) error {
 		if err := w.fn(nextPath, e, child); err != nil {
 			return err
 		}
-		if cerr != nil || !child.IsDirectory {
+		if cerr != nil {
+			w.fs.warn(WarnDegradedRead, "", fmt.Sprintf(
+				"inode %d (at %s) cannot be read (%v); its entry is reported from the directory record alone and nothing beneath it is",
+				e.Inode, nextPath, cerr))
+			if err := w.skip(nextPath, e, SkipInodeUnreadable, cerr); err != nil {
+				return err
+			}
+			continue
+		}
+		if !child.IsDirectory {
 			continue
 		}
 
 		// A directory has exactly one parent in a valid ext filesystem, so a
 		// second arrival means a crafted or damaged tree. Without this the walk
-		// recurses until the stack is gone.
+		// recurses until the stack is gone. Checked before the depth cap: a
+		// directory already walked is missing nothing, however deep the second
+		// name for it sits.
 		if w.seen[e.Inode] {
 			w.fs.warn(WarnDegradedRead, "", fmt.Sprintf(
 				"directory inode %d is reachable more than once (at %s); not descending again",
 				e.Inode, nextPath))
+			if err := w.skip(nextPath, e, SkipRevisit, nil); err != nil {
+				return err
+			}
+			continue
+		}
+		// The cap bounds the recursion, so a crafted chain cannot exhaust the
+		// stack. Past it the contents are missing, which is an omission like any
+		// other.
+		if depth+1 > maxWalkDepth {
+			derr := fmt.Errorf("%w: directory nesting at %s exceeds %d levels", ErrUnsupportedLayout, nextPath, maxWalkDepth)
+			if w.stop {
+				return derr
+			}
+			w.fs.warn(WarnDegradedRead, "", fmt.Sprintf(
+				"directory nesting at %s exceeds %d levels; not descending further", nextPath, maxWalkDepth))
+			if err := w.skip(nextPath, e, SkipDepthLimit, derr); err != nil {
+				return err
+			}
 			continue
 		}
 		w.seen[e.Inode] = true
-		if err := w.descend(e.Inode, nextPath, depth+1); err != nil {
+		if err := w.descend(e, nextPath, depth+1); err != nil {
 			return err
 		}
 	}

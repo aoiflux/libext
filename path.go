@@ -335,9 +335,17 @@ func (fs *FS) buildPathIndex(ctx context.Context, stopAt uint32) (*PathIndex, er
 				// One unreadable directory must not discard the whole index, but
 				// it does mean a miss is no longer proof of absence.
 				ix.truncated = true
+				var partial *dirRecordError
+				if !errors.As(err, &partial) {
+					fs.warn(WarnDegradedRead, "", fmt.Sprintf(
+						"directory %s is unreadable (%v); paths beneath it are not indexed", item.p, err))
+					continue
+				}
+				// The records before a malformed one were read all the same, and
+				// a zero record length - which used to end a listing without an
+				// error - left them indexed. Keeping them keeps those paths.
 				fs.warn(WarnDegradedRead, "", fmt.Sprintf(
-					"directory %s is unreadable (%v); paths beneath it are not indexed", item.p, err))
-				continue
+					"directory %s is read only in part (%v); paths past the fault are not indexed", item.p, err))
 			}
 
 			for _, e := range entries {

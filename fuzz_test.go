@@ -2,7 +2,10 @@ package libext
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -104,6 +107,251 @@ func FuzzOpen(f *testing.F) {
 			})
 		})
 	})
+}
+
+// FuzzWalkSkipContract holds the walk to its promise on damaged images: a walk
+// that stops on omissions returns nil only when it delivered every live entry,
+// and a walk that does not stop reports through OnSkip whatever it left out.
+// The seeds are the fixtures for each kind of omission, so a plain go test run
+// checks the contract on every one of them.
+//
+// The fuzzer is handed only the parts of an image a walk reads past the
+// superblock - the inode table and the directory blocks - laid over a fixed
+// base image. Go's fuzzing engine makes no progress on a whole 1 MiB fixture,
+// and mutating the superblock mostly exercises Open, which FuzzOpen covers.
+// Even at 32 KiB the engine stalls while minimising each new input, so run it
+// with minimisation off:
+//
+//	go test -run xxx -fuzz FuzzWalkSkipContract -fuzzminimizetime 1x -parallel 8
+
+func FuzzWalkSkipContract(f *testing.F) {
+	base := buildTestImage(f, defaultSBConfig())
+	for _, img := range [][]byte{
+		buildNestedDirFixture(f),
+		buildDamagedSubdirFixture(f),
+		buildMixedSkipFixture(f),
+		buildZeroRecLenFixture(f, false),
+		buildZeroRecLenFixture(f, true),
+		buildResyncFixture(f),
+		buildCrossBlockFixture(f),
+		buildUnreadableInodeFixture(f),
+	} {
+		seed := fuzzWalkWindowsOf(img)
+		if !bytes.Equal(fuzzWalkImage(base, seed), img) {
+			f.Fatal("a seed fixture writes outside the fuzzed windows, so its seed would not reproduce it")
+		}
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, windows []byte) {
+		img := fuzzWalkImage(base, windows)
+		for _, permissive := range []bool{false, true} {
+			fs, err := OpenWithOptions(bytes.NewReader(img), Options{Permissive: permissive})
+			if err != nil {
+				return
+			}
+			checkWalkSkipContract(t, fs)
+			fs.Close()
+		}
+	})
+}
+
+// fuzzWalkWindows are the block ranges of a default fixture image that
+// FuzzWalkSkipContract mutates: the inode table, and the directory blocks the
+// walk fixtures use.
+var fuzzWalkWindows = [][2]int{
+	{testInodeTableBlock, testInodeTableBlock + int(defaultSBConfig().inodesCount)*testInodeSize/testBlockSize},
+	{nestedRootBlock, skipDirBlockC + 1},
+}
+
+func fuzzWalkWindowsOf(img []byte) []byte {
+	var out []byte
+	for _, w := range fuzzWalkWindows {
+		out = append(out, img[w[0]*testBlockSize:w[1]*testBlockSize]...)
+	}
+	return out
+}
+
+// fuzzWalkImage lays windows over a copy of base, in order. A short input
+// leaves the rest of base as it was; a long one is cut at the last window.
+func fuzzWalkImage(base, windows []byte) []byte {
+	img := bytes.Clone(base)
+	for _, w := range fuzzWalkWindows {
+		n := copy(img[w[0]*testBlockSize:w[1]*testBlockSize], windows)
+		windows = windows[n:]
+	}
+	return img
+}
+
+// fuzzWalk is what one walk delivered and skipped.
+type fuzzWalk struct {
+	paths   []string
+	entries []DirEntry
+	skips   []skipRecord
+	err     error
+}
+
+func runFuzzWalk(t *testing.T, fs *FS, stop bool) fuzzWalk {
+	t.Helper()
+	var w fuzzWalk
+	start := time.Now()
+	w.err = fs.WalkDirWithOptions(context.Background(), RootInode, WalkOptions{
+		StopOnReadError: stop,
+		OnSkip: func(p string, e DirEntry, reason SkipReason, err error) error {
+			followsFn := len(w.paths) > 0 && w.paths[len(w.paths)-1] == p
+			isStart := len(w.paths) == 0 && p == "/"
+			if !followsFn && !isStart {
+				t.Fatalf("OnSkip(%q, %s) did not follow the walk callback for the same path", p, reason)
+			}
+			switch reason {
+			case SkipReadError, SkipPartialRead, SkipDepthLimit, SkipRevisit, SkipInodeUnreadable:
+			default:
+				t.Fatalf("OnSkip(%q) got unknown reason %q", p, reason)
+			}
+			if (err == nil) != (reason == SkipRevisit) {
+				t.Fatalf("OnSkip(%q, %s) err = %v; err is nil for a revisit and only for a revisit", p, reason, err)
+			}
+			if stop && reason != SkipRevisit {
+				t.Fatalf("OnSkip(%q, %s) in a walk that should have stopped there", p, reason)
+			}
+			w.skips = append(w.skips, skipRecord{path: p, entry: e, reason: reason, err: err, after: len(w.paths)})
+			return nil
+		},
+	}, func(p string, e DirEntry) error {
+		w.paths = append(w.paths, p)
+		w.entries = append(w.entries, e)
+		return nil
+	})
+	if elapsed := time.Since(start); elapsed > fuzzOpBudget {
+		t.Fatalf("walk (stop=%v) took %v, over the %v budget", stop, elapsed, fuzzOpBudget)
+	}
+	return w
+}
+
+func checkWalkSkipContract(t *testing.T, fs *FS) {
+	t.Helper()
+	lax := runFuzzWalk(t, fs, false)
+	strict := runFuzzWalk(t, fs, true)
+
+	omissions := 0
+	for _, s := range lax.skips {
+		if s.reason != SkipRevisit {
+			omissions++
+		}
+	}
+
+	// The two walks are one traversal until the first omission, where the
+	// stopping one ends.
+	if len(strict.paths) > len(lax.paths) || !slices.Equal(strict.paths, lax.paths[:len(strict.paths)]) {
+		t.Fatalf("stopping walk delivered %d paths that are not a prefix of the default walk's %d",
+			len(strict.paths), len(lax.paths))
+	}
+	switch {
+	case strict.err == nil && (lax.err != nil || omissions > 0 || len(strict.paths) != len(lax.paths)):
+		t.Fatalf("stopping walk returned nil after %d entries; the default walk delivered %d, skipped %d and returned %v",
+			len(strict.paths), len(lax.paths), omissions, lax.err)
+	case strict.err != nil && lax.err == nil && omissions == 0:
+		t.Fatalf("stopping walk failed (%v) where the default walk omitted nothing", strict.err)
+	}
+	if strict.err == nil {
+		checkAgainstRecordScan(t, fs, strict)
+	}
+}
+
+// checkAgainstRecordScan is the check that does not trust the listing code: a
+// walk that returned nil while stopping on omissions must have delivered, for
+// every directory it entered, exactly the live records a scan of that
+// directory's blocks finds, and the scan must find no damage. Comparing two
+// walks cannot catch a listing both walks cut short in silence; this can.
+func checkAgainstRecordScan(t *testing.T, fs *FS, w fuzzWalk) {
+	t.Helper()
+	revisit := map[int]bool{}
+	for _, s := range w.skips {
+		revisit[s.after-1] = true
+	}
+	delivered := map[uint32]int{}
+	entered := map[uint32]bool{RootInode: true}
+	for i, e := range w.entries {
+		delivered[e.ParentInode]++
+		if e.IsDirectory && !revisit[i] {
+			entered[e.Inode] = true
+		}
+	}
+	for dir := range entered {
+		live, damage := scanDirRecords(fs, dir)
+		if damage != "" {
+			t.Fatalf("stopping walk returned nil, but directory inode %d is damaged: %s", dir, damage)
+		}
+		if live != delivered[dir] {
+			t.Fatalf("stopping walk returned nil, but delivered %d entries from directory inode %d, which holds %d live records",
+				delivered[dir], dir, live)
+		}
+	}
+}
+
+// scanDirRecords counts a directory's live records, other than "." and "..",
+// block by block, and describes the first damage it meets. It shares only the
+// data read with the library, not the record parsing.
+func scanDirRecords(fs *FS, dir uint32) (live int, damage string) {
+	inode, err := fs.ReadInode(dir)
+	if err != nil {
+		return 0, err.Error()
+	}
+	data, _, err := fs.readInodeDataMapped(inode)
+	if err != nil {
+		return 0, err.Error()
+	}
+	bs := int(fs.sb.BlockSize)
+	unit := bs
+	if inode.HasInline {
+		// Four bytes of parent inode, then records in one unit.
+		if len(data) < 4 {
+			return 0, ""
+		}
+		data = data[4:]
+		unit = len(data)
+	}
+	if unit <= 0 {
+		return 0, ""
+	}
+	hasFileType := fs.sb.FeatureIncompat&IncompatFiletype != 0
+
+	for start := 0; start < len(data); start += unit {
+		block := data[start:min(start+unit, len(data))]
+		last := start+unit >= len(data)
+		for off := 0; off < len(block); {
+			if len(block)-off < DirEntryHeaderSize {
+				// Too short for a record: harmless at the very end of the data,
+				// damage anywhere else, where records must tile the block.
+				if last {
+					break
+				}
+				return live, fmt.Sprintf("offset %d: %d bytes left in the block", start+off, len(block)-off)
+			}
+			raw := binary.LittleEndian.Uint16(block[off+4:])
+			n := int(raw)
+			if bs >= 1<<16 {
+				if raw == 0 || raw == 0xFFFF {
+					n = bs
+				} else {
+					n = int(raw&^3) | int(raw&3)<<16
+				}
+			}
+			nameLen := int(block[off+6])
+			if !hasFileType {
+				nameLen = int(binary.LittleEndian.Uint16(block[off+6:]))
+			}
+			if n < DirEntryHeaderSize || n%4 != 0 || off+n > len(block) || nameLen > 255 || nameLen > n-DirEntryHeaderSize {
+				return live, fmt.Sprintf("offset %d: record length %d, name length %d", start+off, n, nameLen)
+			}
+			name := string(block[off+8 : off+8+nameLen])
+			if binary.LittleEndian.Uint32(block[off:]) != 0 && name != "." && name != ".." {
+				live++
+			}
+			off += n
+		}
+	}
+	return live, ""
 }
 
 func FuzzParseExtentTree(f *testing.F) {

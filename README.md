@@ -166,18 +166,48 @@ Opening and traversal:
 - `(*FS).WalkDirContext(ctx context.Context, startInode uint32, fn func(p string, entry DirEntry) error) error`
 - `(*FS).WalkDirWithInode(startInode uint32, fn func(p string, entry DirEntry, inode Inode) error) error`
 - `(*FS).WalkDirWithInodeContext(ctx context.Context, startInode uint32, fn func(p string, entry DirEntry, inode Inode) error) error`
+- `(*FS).WalkDirWithOptions(ctx context.Context, startInode uint32, opts WalkOptions, fn func(p string, entry DirEntry) error) error`
+- `(*FS).WalkDirWithInodeOptions(ctx context.Context, startInode uint32, opts WalkOptions, fn func(p string, entry DirEntry, inode Inode) error) error`
+- `type WalkOptions struct { StopOnReadError bool; OnSkip func(path string, entry DirEntry, reason SkipReason, err error) error }`
+- `type SkipReason string` with `SkipReadError`, `SkipPartialRead`,
+  `SkipDepthLimit`, `SkipRevisit`, `SkipInodeUnreadable`
 
 Entries from a walk carry `Generation` and `ParentInode` alongside the rest of
 their inode metadata, because the walk reads each child's inode anyway to decide
 whether to descend.
 
-A directory that cannot be listed does not end a walk. Its own record has
-already been reported, a `WarnDegradedRead` names its inode, its path and the
-error, and the walk continues with its siblings; where the listing yielded the
-records read before the fault, those are reported too. Set
-`Options.StopOnReadError bool` to have the walk return the first such error
-instead. `Options.Strict` ends the walk as well, because a walk verifying an
-image must not pass over a directory it could not read.
+By default a walk never stops for damage. A directory that cannot be listed, or
+only in part, an entry whose inode cannot be read, and a directory nested past
+the 4096-level cap are each reported with a `WarnDegradedRead` naming the
+inode, the path and the error, and the walk goes on with their siblings. Entry
+records are still delivered, along with the records a damaged listing read
+before the fault.
+
+A walk can promise more than that, in one of two ways:
+
+- **Fail rather than omit.** Set `Options.StopOnReadError` for every walk on
+  the volume, or `WalkOptions.StopOnReadError` for one walk. The walk then
+  returns an error naming the path and wrapping the cause at the first thing
+  it would leave out, so a walk that returns nil delivered every live entry.
+  `Options.Strict` does the same.
+- **Report every omission.** Set `WalkOptions.OnSkip`. It is called once per
+  omission with the path, the entry, a `SkipReason` and the error, and the walk
+  carries on. Returning an error stops the walk and is returned unchanged. The
+  callback belongs to the one walk, so nothing accumulates on the `FS` and
+  concurrent walks do not see each other's skips.
+
+| Reason | Meaning | What is still delivered |
+|---|---|---|
+| `SkipReadError` | The directory's data could not be read | Nothing inside it |
+| `SkipPartialRead` | A record in the directory did not parse | The entries before the fault, after the `OnSkip` call; under `Permissive`, also the entries after it |
+| `SkipDepthLimit` | The directory is nested past 4096 levels | Nothing inside it |
+| `SkipInodeUnreadable` | The entry's inode could not be read | The entry, with its record's fields only (no `Generation`), and nothing beneath it |
+| `SkipRevisit` | A directory already walked was named again | Everything: it was walked the first time. `err` is nil, and no option stops on it |
+
+`(*FS).ReadInodeState(inodeNum uint32) (Inode, InodeState, error)` tells a live
+inode (`InodeStateInUse`, with its `Generation`) from a free slot
+(`InodeStateFree`) and from one it cannot judge (`InodeStateUnreadable`).
+`ReadInode` cannot tell these apart, because a free slot reads without error.
 
 Naming an inode:
 
@@ -259,11 +289,11 @@ checksum tails of extent tree and directory blocks. It refuses:
 - regular files, directories and slow symlinks that use block pointers on a
   filesystem with the extents feature. An ext3 volume converted to ext4
   legitimately keeps such inodes, so Strict rejects it;
-- a directory a walk could not list, which otherwise degrades to a warning.
+- anything a walk would leave out, which otherwise degrades to a warning.
 
-A failed check returns a `*StrictError`. The two read failures, an entry whose
-inode cannot be read and a directory that cannot be listed, end the walk with
-the read error itself instead.
+A failed check returns a `*StrictError`. A walk that stops because it would
+leave something out returns an error naming the path and wrapping the cause
+instead, as `Options.StopOnReadError` does.
 
 Leaving `Strict` off changes nothing.
 

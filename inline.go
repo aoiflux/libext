@@ -119,6 +119,11 @@ func (fs *FS) inlineDataFromRaw(inode Inode, raw []byte) ([]byte, error) {
 // It differs from an on-disk directory block in two ways that break a normal
 // parser: the first four bytes are the parent inode rather than a record, and
 // there are no "." or ".." entries at all.
+//
+// The error is the first malformed record even under Options.Permissive, which
+// still recovers what follows it; ListDir decides whether to report it. The
+// records are parsed as one unit, because the kernel reads the in-inode part
+// and the xattr part into one buffer and checks them there.
 func (fs *FS) inlineDirEntries(inode Inode, data []byte) ([]DirEntry, error) {
 	if len(data) < 4 {
 		return nil, nil
@@ -130,7 +135,7 @@ func (fs *FS) inlineDirEntries(inode Inode, data []byte) ([]DirEntry, error) {
 		{Inode: parent, Name: "..", FileType: FileTypeDir, IsDirectory: true},
 	}
 
-	rest, err := fs.parseDirEntries(data[4:])
+	rest, err := fs.parseDirStream(data[4:], 0)
 	entries = append(entries, rest...)
 	return entries, err
 }
