@@ -178,6 +178,9 @@ volume returns exactly what it did in v0.4.2.
   unless the comparison ran and found nothing incompatible. A change to
   `LibraryVersion`'s value, which every release makes, is the one change it
   lets through. It also passes shellcheck.
+- **The `testdata/*.sh` scripts always check out with LF line endings.** A new
+  `.gitattributes` sets `*.sh text eol=lf`. Without it, a Windows checkout with
+  `core.autocrlf=true` writes them with CRLF, and bash refuses to run them.
 - The `traverse` example checks its walk's error and prints the volume's
   warnings, rather than discarding both.
 

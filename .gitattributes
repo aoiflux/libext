@@ -1,0 +1,4 @@
+# The testdata scripts run under bash (WSL, Linux, CI). A Windows checkout with
+# core.autocrlf=true would write them with CRLF, and bash then fails on the
+# first line with "$'\r': command not found".
+*.sh text eol=lf
