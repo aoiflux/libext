@@ -36,7 +36,7 @@ func main() {
 	}
 
 	fmt.Printf("Traversing %s\n", os.Args[2])
-	_ = vol.WalkDir(start.InodeNumber(), func(p string, e libext.DirEntry) error {
+	err = vol.WalkDir(start.InodeNumber(), func(p string, e libext.DirEntry) error {
 		kind := "FILE"
 		if e.IsDirectory {
 			kind = "DIR "
@@ -44,4 +44,11 @@ func main() {
 		fmt.Printf("[%s] %s\n", kind, path.Clean(p))
 		return nil
 	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	// The walk goes on past what it cannot read; these say what that was.
+	for _, w := range vol.Warnings() {
+		fmt.Fprintln(os.Stderr, "warning:", w)
+	}
 }

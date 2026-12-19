@@ -154,7 +154,9 @@ func (p *PathIndex) ParentOf(inodeNum uint32) (uint32, bool) {
 func (p *PathIndex) Len() int { return len(p.paths) }
 
 // Truncated reports whether the walk stopped short of the whole tree, because a
-// directory could not be read, a cycle was found, or the depth cap was hit.
+// directory or an entry's inode could not be read, a cycle was found, or the
+// depth cap was hit. Under Options.StopOnReadError each of those but the cycle
+// fails BuildPathIndex instead.
 //
 // When it is true, an inode missing from the index may still be linked
 // somewhere the walk could not reach. Warnings says where the walk gave up.
@@ -324,6 +326,10 @@ func (fs *FS) buildPathIndex(ctx context.Context, stopAt uint32) (*PathIndex, er
 			queue = queue[1:]
 
 			if item.depth > maxWalkDepth {
+				if fs.stopOnReadError() {
+					return fmt.Errorf("%w: directory nesting at %s exceeds %d levels",
+						ErrUnsupportedLayout, item.p, maxWalkDepth)
+				}
 				ix.truncated = true
 				fs.warn(WarnDegradedRead, "", fmt.Sprintf(
 					"directory nesting at %s exceeds %d levels; not descending further", item.p, maxWalkDepth))
@@ -332,6 +338,9 @@ func (fs *FS) buildPathIndex(ctx context.Context, stopAt uint32) (*PathIndex, er
 
 			entries, err := fs.ListDir(item.inode)
 			if err != nil {
+				if fs.stopOnReadError() {
+					return fmt.Errorf("%s: %w", item.p, err)
+				}
 				// One unreadable directory must not discard the whole index, but
 				// it does mean a miss is no longer proof of absence.
 				ix.truncated = true
@@ -375,7 +384,21 @@ func (fs *FS) buildPathIndex(ctx context.Context, stopAt uint32) (*PathIndex, er
 				}
 
 				child, err := fs.ReadInode(e.Inode)
-				if err != nil || !child.IsDirectory {
+				if err != nil {
+					if fs.stopOnReadError() {
+						return fmt.Errorf("%s: %w", childPath, err)
+					}
+					// Without its inode there is no telling whether the entry is
+					// a directory, so whatever may lie beneath it goes unindexed
+					// and a miss is no longer proof of absence. The entry's own
+					// path came from its record and stays.
+					ix.truncated = true
+					fs.warn(WarnDegradedRead, "", fmt.Sprintf(
+						"inode %d (at %s) cannot be read (%v); paths beneath it are not indexed",
+						e.Inode, childPath, err))
+					continue
+				}
+				if !child.IsDirectory {
 					continue
 				}
 				if seenDirs[e.Inode] {

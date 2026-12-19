@@ -90,6 +90,36 @@ func FuzzOpen(f *testing.F) {
 			}
 		})
 		timed("PathFor", func() { _, _ = fs.PathFor(RootInode) })
+		timed("FastCommitOps", func() { _, _ = fs.FastCommitOps() })
+		timed("GetJournalFeatures", func() { _ = fs.GetJournalFeatures() })
+
+		// StopOnReadError turns each place a call would leave something out
+		// into an early return, so every call that honours it is run again
+		// with it set: those returns must neither panic nor leave a call
+		// unbounded.
+		stop, err := OpenWithOptions(bytes.NewReader(img), Options{Permissive: true, StopOnReadError: true})
+		if err != nil {
+			return
+		}
+		defer stop.Close()
+		timed("StopOnReadError ListDirEx", func() {
+			_, _ = stop.ListDirEx(RootInode, DirOptions{WithInodeMetadata: true})
+		})
+		timed("StopOnReadError BuildPathIndex", func() { _, _ = stop.BuildPathIndex() })
+		timed("StopOnReadError DeletedEntries", func() {
+			_, _ = stop.DeletedEntriesWithOptions(DeletedScanOptions{MaxResults: 16})
+		})
+		timed("StopOnReadError ScanForOrphanedInodes", func() { _ = stop.ScanForOrphanedInodes(16) })
+		timed("StopOnReadError ScanDirSlack", func() { _, _ = stop.ScanDirSlack(RootInode) })
+		timed("StopOnReadError GetXAttrs", func() { _, _ = stop.GetXAttrs(RootInode) })
+		timed("StopOnReadError Extents", func() { _, _ = stop.Extents(RootInode) })
+		timed("StopOnReadError journal", func() {
+			_, _ = stop.FastCommitOps()
+			if jx, err := stop.BuildJournalIndex(); err == nil {
+				_, _ = jx.BlockCopies(0)
+			}
+		})
+		timed("StopOnReadError ReportDeep", func() { _, _ = stop.ReportDeep("fuzz") })
 
 		// Strict adds its own reads - tree block tails, directory tails, every
 		// named inode - and must hold to the same budget.

@@ -179,7 +179,9 @@ func (f *File) ReadDir() ([]DirEntry, error) {
 		return nil, err
 	}
 	for i := range entries {
-		f.volume.fillEntryFromInode(&entries[i])
+		if err := f.volume.fillEntryFromInode(f.inode.Number, &entries[i]); err != nil {
+			return nil, err
+		}
 	}
 	return entries, nil
 }

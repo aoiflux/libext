@@ -12,6 +12,7 @@ package libext
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 // DirSlackEntry is a directory record recovered from the unused tail of a live
@@ -89,18 +90,30 @@ func (fs *FS) ScanDirSlackContext(ctx context.Context, dirInode uint32) ([]DirSl
 		out = append(out, fs.scanDirBlockSlack(dirInode, data[start:end], int64(start))...)
 	}
 
-	fs.markShadowedSlack(data, out)
+	if err := fs.markShadowedSlack(dirInode, data, out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
 // markShadowedSlack flags recovered records that merely duplicate a live entry.
-func (fs *FS) markShadowedSlack(data []byte, slack []DirSlackEntry) {
+//
+// When the live records do not all parse, a recovered copy of one past the
+// damage is left unflagged and reads as a deletion. That is warned about, or
+// under StopOnReadError is an error, rather than passed off as a full check.
+func (fs *FS) markShadowedSlack(dirInode uint32, data []byte, slack []DirSlackEntry) error {
 	if len(slack) == 0 {
-		return
+		return nil
 	}
-	live, err := fs.parseDirEntries(data)
-	if err != nil && len(live) == 0 {
-		return
+	live, fault := fs.parseDirStream(data, int(fs.sb.BlockSize))
+	if fault != nil {
+		if fs.stopOnReadError() {
+			return fmt.Errorf("directory inode %d: live records needed to check recovered ones: %w",
+				dirInode, fault)
+		}
+		fs.warn(WarnDegradedRead, "", fmt.Sprintf(
+			"directory inode %d: a live record did not parse (%v); ShadowsLive is set only from the records that did",
+			dirInode, fault))
 	}
 
 	type key struct {
@@ -116,6 +129,7 @@ func (fs *FS) markShadowedSlack(data []byte, slack []DirSlackEntry) {
 			slack[i].ShadowsLive = true
 		}
 	}
+	return nil
 }
 
 // scanDirBlockSlack mines one directory block.

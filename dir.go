@@ -45,7 +45,7 @@ func (fs *FS) listDir(inodeNum uint32) (entries []DirEntry, err error, stepped e
 		}
 		entries, fault = fs.parseDirStream(data, int(fs.sb.BlockSize))
 	}
-	if fs.opts.Permissive {
+	if fs.opts.Permissive && !fs.stopOnReadError() {
 		stepped, fault = fault, nil
 	}
 	if fault == nil {
@@ -92,11 +92,12 @@ func (e *dirRecordError) Error() string {
 
 func (e *dirRecordError) Unwrap() error { return e.err }
 
-// parseDirEntries parses a block directory's data, returning the entries and,
-// unless Options.Permissive is set, the malformed record that ended the parse.
+// parseDirEntries parses a block directory's data, returning the entries and
+// the malformed record that ended the parse - unless Options.Permissive
+// stepped over it, which it does only while StopOnReadError is off.
 func (fs *FS) parseDirEntries(data []byte) ([]DirEntry, error) {
 	entries, fault := fs.parseDirStream(data, int(fs.sb.BlockSize))
-	if fs.opts.Permissive {
+	if fs.opts.Permissive && !fs.stopOnReadError() {
 		return entries, nil
 	}
 	return entries, fault
@@ -111,7 +112,9 @@ func (fs *FS) parseDirEntries(data []byte) ([]DirEntry, error) {
 // the entries are those before it. With Permissive the parser warns,
 // resynchronises to the next 4-byte boundary and goes on, which recovers the
 // records after damage in the middle of a block; the error still names the
-// first record it stepped over.
+// first record it stepped over. StopOnReadError overrides Permissive here:
+// what resynchronisation steps over is left out, and that option asks for
+// nothing to be left out without an error.
 func (fs *FS) parseDirStream(data []byte, unit int) ([]DirEntry, error) {
 	if unit <= 0 {
 		unit = len(data)
@@ -128,7 +131,7 @@ func (fs *FS) parseDirStream(data []byte, unit int) ([]DirEntry, error) {
 			if first == nil {
 				first = fault
 			}
-			if !fs.opts.Permissive {
+			if !fs.opts.Permissive || fs.stopOnReadError() {
 				return entries, fault
 			}
 			fs.warn(WarnDegradedRead, "", fmt.Sprintf(
@@ -240,7 +243,7 @@ func (fs *FS) ListDirEx(inodeNum uint32, opts DirOptions) ([]DirEntry, error) {
 	if err != nil {
 		return entries, err
 	}
-	return fs.decorateEntries(entries, opts), nil
+	return fs.decorateEntries(inodeNum, entries, opts)
 }
 
 // ReadDirEx reads the directory with per-entry detail controlled by opts.
@@ -251,19 +254,21 @@ func (f *File) ReadDirEx(opts DirOptions) ([]DirEntry, error) {
 	return f.volume.ListDirEx(f.inode.Number, opts)
 }
 
-// decorateEntries applies DirOptions to a raw listing.
-func (fs *FS) decorateEntries(entries []DirEntry, opts DirOptions) []DirEntry {
+// decorateEntries applies DirOptions to a raw listing of directory dir.
+func (fs *FS) decorateEntries(dir uint32, entries []DirEntry, opts DirOptions) ([]DirEntry, error) {
 	out := entries[:0]
 	for _, e := range entries {
 		if !opts.IncludeDotEntries && (e.Name == "." || e.Name == "..") {
 			continue
 		}
 		if opts.WithInodeMetadata {
-			fs.fillEntryFromInode(&e)
+			if err := fs.fillEntryFromInode(dir, &e); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, e)
 	}
-	return out
+	return out, nil
 }
 
 // applyInode copies inode-level detail onto a directory entry.
@@ -285,15 +290,27 @@ func applyInode(e *DirEntry, inode Inode) {
 	e.Deleted = inode.Deleted()
 }
 
-// fillEntryFromInode copies inode-level detail onto a directory entry. Failures
-// are silent: an entry whose inode cannot be read is still a real name that was
-// present in the directory, and dropping it would lose evidence.
-func (fs *FS) fillEntryFromInode(e *DirEntry) {
+// fillEntryFromInode copies inode-level detail onto an entry listed from
+// directory dir.
+//
+// An entry whose inode cannot be read is still a real name that was present in
+// the directory, and dropping it would lose evidence, so by default it is kept
+// with only its record's fields. Without its inode's fields it reads as an
+// empty file, though, so a WarnDegradedRead says which entry it is, and under
+// StopOnReadError the listing fails instead.
+func (fs *FS) fillEntryFromInode(dir uint32, e *DirEntry) error {
 	inode, err := fs.ReadInode(e.Inode)
 	if err != nil {
-		return
+		if fs.stopOnReadError() {
+			return fmt.Errorf("%q (inode %d) in directory inode %d: %w", e.Name, e.Inode, dir, err)
+		}
+		fs.warn(WarnDegradedRead, "", fmt.Sprintf(
+			"inode %d (%q in directory inode %d) cannot be read (%v); the entry is listed without its inode's metadata",
+			e.Inode, e.Name, dir, err))
+		return nil
 	}
 	applyInode(e, inode)
+	return nil
 }
 
 func (fs *FS) LookupPath(p string) (DirEntry, error) {
@@ -528,7 +545,7 @@ func (fs *FS) walkDir(ctx context.Context, startInode uint32, opts WalkOptions, 
 		fs:     fs,
 		ctx:    ctx,
 		fn:     fn,
-		stop:   fs.opts.Strict || fs.opts.StopOnReadError || opts.StopOnReadError,
+		stop:   fs.stopOnReadError() || opts.StopOnReadError,
 		onSkip: opts.OnSkip,
 		// The start is already entered, so a record pointing back at it is a
 		// cycle rather than a first arrival.

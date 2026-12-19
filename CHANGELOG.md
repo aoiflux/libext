@@ -14,6 +14,14 @@ exactly once, with the path, the entry, a typed `SkipReason` and the error, and
 the walk carries on. A directory reached a second time is reported as
 `SkipRevisit` and never stops a walk, because nothing is missing.
 
+The same rule now holds for every call, not only walks. Whatever a call cannot
+read and goes on without, it names in a `WarnDegradedRead` together with what
+it left out because of it; with `Options.StopOnReadError` or `Options.Strict`
+set it returns that as an error instead. The `Options.StopOnReadError`
+documentation lists each call and what it stops on. EXT-9 to EXT-21 below are
+the places v0.4.2 left something out without a word, or warned where
+`StopOnReadError` asked it to stop.
+
 ### Fixed
 
 - **EXT-1: an entry whose inode could not be read slipped past
@@ -61,10 +69,86 @@ the walk carries on. A directory reached a second time is reported as
   kernel rejects this as a "directory entry overrun". A record must now end
   within its block, or within the inline area for an inline directory;
   otherwise it is a malformed record.
+- **EXT-9: `BuildPathIndex` did not count an unreadable inode as missing.**
+  An entry whose inode could not be read was indexed without the paths beneath
+  it, and the index still said it was complete. It now reports itself
+  `Truncated` and warns, naming the inode and the path.
+- **EXT-10: `StopOnReadError` reached only walks.** Every other call warned
+  and went on past what it could not read, the option set or not. It now ends
+  `BuildPathIndex` (a directory, an entry's inode, nesting past the cap),
+  `ListDir` and every listing call under `Permissive` (a record it would step
+  over), `InodeExtents` and every file read under `Permissive` (an overlapping
+  extent it would clip), `GetXAttrs` and `GetInlineXAttrs` (a value stored in
+  its own inode), `Report` and `ReportDeep` (a file's block map),
+  `ListJournalTransactions` and `FastCommitOps` (a journal block), and the
+  orphan chain and orphan file read by `OrphanInodes` and `ScanDeleted`. Under
+  `StopOnReadError`, what `Permissive` would step over or clip is an error
+  again; `Permissive` alone behaves as before.
+- **EXT-11: `ScanDeleted` stepped over what it could not read without a
+  word.** A directory whose slack it could not scan, inodes in the table it
+  could not read, and an inode or block bitmap it could not read were all
+  passed over. The bitmaps left `Allocated` false, a claim that nothing had
+  reused the inode, and `Recoverable` at its most cautious, with no reason
+  given. Each is now a `WarnDegradedRead` naming the directory, the inodes (a
+  run of them counted in one warning) or the group, or an error under
+  `StopOnReadError`. A block pointer outside the volume still makes recovery
+  `RecoveryPartial`, without a warning: it is a fact about the inode's map,
+  not a read that failed.
+- **EXT-12: the journal index dropped copies without a word.**
+  `JournalIndex.BlockCopies` left out a copy whose block it could not read, so
+  fewer copies read the same as a block journalled fewer times, and
+  `BuildJournalIndex` dropped a tag naming a journal block past the journal's
+  end. Both now warn, naming the filesystem block, or fail under
+  `StopOnReadError`.
+- **EXT-13: `ReportDeep` left out inodes it could not read.** They are now
+  counted in one warning naming the first, or the report fails under
+  `StopOnReadError`. A checksum that fails in the part of the inode table its
+  group descriptor marks never written is not counted, here or in
+  `ScanDeleted` with `IncludeUninit`: nothing ever set that checksum and the
+  kernel never reads the slot, so nothing the filesystem holds is left out,
+  and a healthy volume opened with `VerifyChecksums` or `Strict` reports
+  exactly what it did before.
+- **EXT-14: `ListDirEx` with `WithInodeMetadata` and `File.ReadDir` passed an
+  unreadable inode off as an empty file.** The entry came back with only its
+  record's fields and no warning. It still does, now with a warning naming the
+  entry, its inode and its directory, or the listing fails under
+  `StopOnReadError`.
+- **EXT-15: `ScanDirSlack` checked recovered records against a partial
+  listing.** `ShadowsLive` marks a recovered record that copies a live one.
+  When the live records did not all parse, a copy of one past the damage read
+  as a deletion. A warning now says the check was partial, or the scan fails
+  under `StopOnReadError`.
+- **EXT-16: an allocation bit past the end of its bitmap read as free.** A
+  bitmap is one block, so a superblock that puts more inodes or blocks in a
+  group than the block has bits asks about bits no bitmap holds; the kernel
+  refuses such a superblock. `InodeAllocated` and `BlockAllocated` now return
+  an error wrapping `ErrUnsupportedLayout` for those bits, as `BlockAllocated`
+  already did for a block outside the filesystem.
+- **EXT-17: `GetJournalFeatures` hid an unreadable journal.** The `journal_*`
+  keys were simply missing. A warning now says why. It has no error to return.
+- **EXT-18: a size probe that failed turned off bounds checking without a
+  word.** When the reader's `Stat` failed, `Open` treated the image as having
+  no known size. It still opens, and now warns that reads are not
+  bounds-checked.
+- **EXT-19: `ScanForOrphanedInodes` dropped `ScanDeleted`'s error.** A scan
+  that ended early read as a complete one. It now warns that the list is
+  incomplete. Its deprecation note, which said it never returns results, now
+  says what it returns.
+- **EXT-20: `ScanDeleted` skipped groups `Permissive` could not load.**
+  `Permissive` opens an image whose later group descriptors cannot be read,
+  keeping the groups before them, and the inode table pass covered only those.
+  It now warns, naming the groups it could not examine, or fails under
+  `StopOnReadError` with the descriptor's read error.
+- **EXT-21: a fast-commit area larger than the journal was quietly shrunk.**
+  `FastCommitOps` read the whole journal as fast-commit records, its own
+  superblock and descriptors included. It still does by default, now with a
+  warning; under `StopOnReadError` it returns an error wrapping
+  `ErrUnsupportedLayout`.
 
-EXT-1, EXT-2, EXT-4 and EXT-6 make `StopOnReadError` and `Strict` stop in more
-places than before. That is the promise the option always made, so it is
-listed here as a fix rather than placed behind a new option.
+EXT-1, EXT-2, EXT-4, EXT-6 and EXT-10 make `StopOnReadError` and `Strict` stop
+in more places than before. That is the promise the option always made, so it
+is listed here as a fix rather than placed behind a new option. A healthy
+volume returns exactly what it did in v0.4.2.
 
 ### Changed
 
@@ -82,7 +166,20 @@ listed here as a fix rather than placed behind a new option.
   For a malformed record, the index now keeps the entries before the fault,
   still reports itself `Truncated`, and warns that the directory was read only
   in part. A directory whose data cannot be read is still dropped.
+- **The legacy orphan chain separates a loop from a break.** A link back into
+  the chain is warned about as `orphan chain loops back to inode <n>`, since
+  every member was already listed; a link past the inode count keeps its
+  `orphan chain broken at inode <n>` warning and fails under
+  `StopOnReadError`.
 - `LibraryVersion`, recorded on every `EXTReport`, is now `v0.5.0`.
+- **`testdata/apidiff.sh` fails when it cannot compare.** It printed `OK`
+  when the working tree did not compile or `apidiff` could not be installed,
+  because it only looked for an "Incompatible changes" heading. It now exits 1
+  unless the comparison ran and found nothing incompatible. A change to
+  `LibraryVersion`'s value, which every release makes, is the one change it
+  lets through. It also passes shellcheck.
+- The `traverse` example checks its walk's error and prints the volume's
+  warnings, rather than discarding both.
 
 ### Added
 
@@ -108,16 +205,19 @@ listed here as a fix rather than placed behind a new option.
 - **`ReadInodeState`**, which reports an inode as `InodeStateInUse` (with its
   `Generation`), `InodeStateFree` or `InodeStateUnreadable`. `ReadInode`
   cannot make this distinction, because a free slot reads without error.
-  - Free: the inode bitmap marks the slot free, or the inode has no links. A
-    deletion time is not required, because the orphan list stores the next
-    orphan's number in `i_dtime`.
-  - Unreadable: the inode or its bitmap cannot be read, or the bitmap marks
-    the slot free while the written part of the table holds a linked,
-    undeleted inode.
+  - Free: the inode bitmap marks the slot free and its table entry holds no
+    linked, undeleted inode, or the inode has no links. A deletion time is not
+    required, because the orphan list stores the next orphan's number in
+    `i_dtime`. A slot in the part of the table never written is free without
+    a read, and its `Inode` is the zero value.
+  - Unreadable: the inode, its table entry or its bitmap cannot be read, or
+    the bitmap marks the slot free while the table holds a linked, undeleted
+    inode.
 - `FuzzWalkSkipContract`. On mutated images it checks that `OnSkip` keeps its
   ordering and error shape, and that a walk under `StopOnReadError` returns
   nil only if a separate record scan finds every directory it entered
-  undamaged and fully delivered.
+  undamaged and fully delivered. `FuzzOpen` now also runs every call that
+  honours `StopOnReadError` with it set.
 
 ## v0.4.2
 

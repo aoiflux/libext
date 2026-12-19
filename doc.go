@@ -137,15 +137,21 @@
 // entry whose inode cannot be read, and a directory past its depth cap, the
 // same way.
 //
-// A walk can be held to more than a warning. Options.StopOnReadError, or
-// WalkOptions.StopOnReadError for a single walk, makes it fail at the first
-// thing it would leave out, so a walk that returns nil delivered every live
-// entry; Options.Strict does so as well, since a walk verifying an image must
+// Nothing is left out without a word. Whatever a call cannot read and goes on
+// without - a directory, an inode, a bitmap, a journal block, a value stored
+// in its own inode - it names in a WarnDegradedRead, with what it left out
+// because of it.
+//
+// A call can be held to more than a warning. Options.StopOnReadError makes
+// every call fail at the first thing it would leave out, so a call that
+// returns nil left nothing out; the Options documentation lists the calls and
+// what each stops on. WalkOptions.StopOnReadError asks the same of a single
+// walk. Options.Strict does so as well, since a call verifying an image must
 // not pass over what it could not read. WalkOptions.OnSkip instead hands each
-// omission to a callback - path, entry, SkipReason and error - and carries on,
-// for a caller that wants the readable part and an exact list of the rest. A
-// directory reached twice is reported as SkipRevisit and never stops a walk:
-// nothing is missing.
+// omission a walk makes to a callback - path, entry, SkipReason and error -
+// and carries on, for a caller that wants the readable part and an exact list
+// of the rest. A directory reached twice is reported as SkipRevisit and never
+// stops a walk: nothing is missing.
 //
 // # Verifying well-formed images
 //
@@ -156,8 +162,9 @@
 // directory blocks, and refuses holes, unwritten runs and short maps in data
 // being read, extents past the end of the filesystem, duplicate names, named
 // inodes that are unlinked or deleted, and block-mapped inodes on an extents
-// filesystem. A walk under Strict also stops at anything it would leave out,
-// returning an error that names the path and wraps the cause. Every other
+// filesystem. A call under Strict also stops at anything it would leave out,
+// returning an error that names what it could not read and wraps the cause,
+// as StopOnReadError does. Every other
 // refusal is a *StrictError wrapping ErrStrict:
 //
 //	vol, err := libext.OpenWithOptions(r, libext.Options{Strict: true})

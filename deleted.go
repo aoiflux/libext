@@ -3,6 +3,7 @@ package libext
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path"
 	"sort"
 )
@@ -186,12 +187,13 @@ func (fs *FS) ScanDeletedContext(ctx context.Context, opts DeletedScanOptions, f
 	}
 
 	sc := &deletedScan{
-		fs:      fs,
-		ctx:     ctx,
-		opts:    opts,
-		seen:    make(map[uint32]bool),
-		slack:   make(map[uint32]slackName),
-		claimed: make(map[uint32]bool),
+		fs:       fs,
+		ctx:      ctx,
+		opts:     opts,
+		seen:     make(map[uint32]bool),
+		slack:    make(map[uint32]slackName),
+		claimed:  make(map[uint32]bool),
+		reported: make(map[string]bool),
 	}
 
 	err := sc.run(fn)
@@ -222,7 +224,60 @@ type deletedScan struct {
 	// by scanInodeTable, which needs the same answers.
 	pathIx *PathIndex
 
+	// reported holds what each fault named, so one unreadable bitmap - met
+	// once for every entry it would have answered for - costs one warning.
+	reported map[string]bool
+
 	count int
+}
+
+// scanFault is something a deleted-file scan could not read. Faults are
+// gathered where they happen - on a worker goroutine when the inode table is
+// scanned in parallel - and reported from the calling goroutine in a fixed
+// order, so the warnings, and the error a stopping scan returns, do not depend
+// on Options.Parallelism.
+type scanFault struct {
+	what        string // what could not be read
+	consequence string // what the scan leaves out because of it
+	err         error
+}
+
+// report hands each fault to FS.readFault once, by what it names. Under
+// StopOnReadError the first one ends the scan.
+func (sc *deletedScan) report(faults ...scanFault) error {
+	for _, f := range faults {
+		if sc.reported[f.what] {
+			continue
+		}
+		sc.reported[f.what] = true
+		if err := sc.fs.readFault(f.what, f.consequence, f.err); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// inodeBitmapFault is an unreadable inode bitmap, met while asking whether
+// inodeNum is allocated.
+func (sc *deletedScan) inodeBitmapFault(inodeNum uint32, err error) scanFault {
+	return scanFault{
+		what: fmt.Sprintf("the inode bitmap of group %d", (inodeNum-1)/sc.fs.sb.InodesPerGroup),
+		consequence: "deleted entries whose inode it covers report Allocated false " +
+			"without knowing whether the inode has been reused",
+		err: err,
+	}
+}
+
+// blockBitmapFault is an unreadable block bitmap, met while asking whether
+// block has been reused.
+func (sc *deletedScan) blockBitmapFault(block uint64, err error) scanFault {
+	group := (block - uint64(sc.fs.sb.FirstDataBlock)) / uint64(sc.fs.sb.BlocksPerGroup)
+	return scanFault{
+		what: fmt.Sprintf("the block bitmap of group %d", group),
+		consequence: "deleted files with blocks it covers are judged RecoveryPartial " +
+			"without checking whether those blocks were reused",
+		err: err,
+	}
 }
 
 func (sc *deletedScan) emit(fn func(DeletedEntry) error, e DeletedEntry) error {
@@ -302,6 +357,18 @@ func (sc *deletedScan) indexSlack() error {
 		dirPath := ix.dirs[dirInode]
 		entries, err := fs.ScanDirSlackContext(sc.ctx, dirInode)
 		if err != nil {
+			// A cancelled scan is the caller's doing, not a directory that could
+			// not be read.
+			if ctxErr := sc.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			if err := sc.report(scanFault{
+				what:        fmt.Sprintf("directory %s (inode %d)", dirPath, dirInode),
+				consequence: "deleted names left in its slack are not reported",
+				err:         err,
+			}); err != nil {
+				return err
+			}
 			continue
 		}
 		for _, s := range entries {
@@ -361,7 +428,12 @@ func (sc *deletedScan) emitUnclaimedSlack(fn func(DeletedEntry) error) error {
 			Path:        s.path,
 			Source:      DeletedSourceDirSlack,
 		}
-		if allocated, err := sc.fs.InodeAllocated(num); err == nil {
+		allocated, err := sc.fs.InodeAllocated(num)
+		if err != nil {
+			if err := sc.report(sc.inodeBitmapFault(num, err)); err != nil {
+				return err
+			}
+		} else {
 			entry.Allocated = allocated
 		}
 		if err := sc.emit(fn, entry); err != nil {
@@ -395,22 +467,41 @@ func (sc *deletedScan) scanInodeTable(fn func(DeletedEntry) error) error {
 	paths := ix.paths
 
 	groups := len(fs.groups)
+	if kept := uint32(groups); kept < fs.sb.GroupsCount {
+		// Permissive kept only the groups whose descriptors it could read at
+		// Open, so the inodes of the rest are beyond this pass.
+		what := fmt.Sprintf("groups %d to %d", kept, fs.sb.GroupsCount-1)
+		if kept == fs.sb.GroupsCount-1 {
+			what = fmt.Sprintf("group %d", kept)
+		}
+		if err := sc.report(scanFault{
+			what:        what,
+			consequence: "the deleted-file scan does not examine their inodes",
+			err:         fs.groupsLost,
+		}); err != nil {
+			return err
+		}
+	}
 	if groups == 0 {
 		return nil
 	}
 
-	// Each worker returns the entries it found; nothing is emitted from inside
-	// a worker, which is what keeps the callback single-threaded.
+	// Each worker returns the entries it found and the faults it met; nothing
+	// is emitted or reported from inside a worker, which is what keeps the
+	// callback single-threaded and the warnings in group order.
 	perGroup, err := parallelMap(sc.ctx, fs.effectiveParallelism(), groups,
-		func(ctx context.Context, i int) ([]DeletedEntry, error) {
+		func(ctx context.Context, i int) (groupScan, error) {
 			return sc.scanGroup(ctx, uint32(i), paths)
 		})
 	if err != nil {
 		return err
 	}
 
-	for _, entries := range perGroup {
-		for _, entry := range entries {
+	for _, g := range perGroup {
+		if err := sc.report(g.faults...); err != nil {
+			return err
+		}
+		for _, entry := range g.entries {
 			sc.nameFor(&entry)
 			if err := sc.emit(fn, entry); err != nil {
 				return err
@@ -420,12 +511,19 @@ func (sc *deletedScan) scanInodeTable(fn func(DeletedEntry) error) error {
 	return nil
 }
 
+// groupScan is what scanGroup found in one group: the deleted entries, and the
+// faults it met finding them.
+type groupScan struct {
+	entries []DeletedEntry
+	faults  []scanFault
+}
+
 // scanGroup examines one block group's slice of the inode table.
 //
 // It reads and decodes but never emits, and touches no scan-wide state beyond
 // the read-only path index, so it is safe to run concurrently for distinct
 // groups.
-func (sc *deletedScan) scanGroup(ctx context.Context, g uint32, paths map[uint32]string) ([]DeletedEntry, error) {
+func (sc *deletedScan) scanGroup(ctx context.Context, g uint32, paths map[uint32]string) (groupScan, error) {
 	fs := sc.fs
 	gd := fs.groups[g]
 
@@ -434,19 +532,20 @@ func (sc *deletedScan) scanGroup(ctx context.Context, g uint32, paths map[uint32
 		usable = fs.sb.InodesPerGroup
 	}
 	if usable == 0 {
-		return nil, nil
+		return groupScan{}, nil
 	}
 
 	var (
-		found []DeletedEntry
-		base  = g * fs.sb.InodesPerGroup
+		found      groupScan
+		unreadable unreadableInodes
+		base       = g * fs.sb.InodesPerGroup
 	)
 	for i := uint32(0); i < usable; i++ {
 		// Cancellation is checked per batch rather than per inode: the check is
 		// cheap but not free, and a group is already a bounded unit of work.
 		if i%cancellationCheckInterval == 0 {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return groupScan{}, err
 			}
 		}
 
@@ -460,6 +559,17 @@ func (sc *deletedScan) scanGroup(ctx context.Context, g uint32, paths map[uint32
 
 		inode, err := fs.ReadInode(num)
 		if err != nil {
+			// Reached only with IncludeUninit, which reads past the written
+			// part of the table.
+			if fs.unwrittenSlotMismatch(num, err) {
+				continue
+			}
+			unreadable.add(num, err)
+			if fs.stopOnReadError() {
+				// The first one ends the scan, so the rest of the group is not
+				// worth reading.
+				break
+			}
 			continue
 		}
 		if !inode.Deleted() {
@@ -471,7 +581,16 @@ func (sc *deletedScan) scanGroup(ctx context.Context, g uint32, paths map[uint32
 			continue
 		}
 
-		found = append(found, sc.describe(inode, DeletedSourceInodeTable))
+		entry, faults := sc.describe(inode, DeletedSourceInodeTable)
+		found.entries = append(found.entries, entry)
+		found.faults = append(found.faults, faults...)
+	}
+	if unreadable.count > 0 {
+		found.faults = append(found.faults, scanFault{
+			what:        unreadable.what(fmt.Sprintf("in group %d", g)),
+			consequence: "the deleted-file scan does not examine them",
+			err:         unreadable.err,
+		})
 	}
 	return found, nil
 }
@@ -493,9 +612,19 @@ func (sc *deletedScan) scanOrphans(fn func(DeletedEntry) error) error {
 
 		inode, err := sc.fs.ReadInode(num)
 		if err != nil {
+			if err := sc.report(scanFault{
+				what:        fmt.Sprintf("orphan inode %d", num),
+				consequence: "it is not reported",
+				err:         err,
+			}); err != nil {
+				return err
+			}
 			continue
 		}
-		entry := sc.describe(inode, sources[i])
+		entry, faults := sc.describe(inode, sources[i])
+		if err := sc.report(faults...); err != nil {
+			return err
+		}
 		// An inode on the orphan chain stores its successor in i_dtime, so the
 		// decoded deletion time is meaningless for it.
 		if sources[i] == DeletedSourceOrphanList {
@@ -512,7 +641,10 @@ func (sc *deletedScan) scanOrphans(fn func(DeletedEntry) error) error {
 var zeroTime = Timestamps{}.Dtime
 
 // describe builds an entry from an inode, including a recoverability judgement.
-func (sc *deletedScan) describe(inode Inode, source DeletedSource) DeletedEntry {
+//
+// It returns the bitmap faults it met along with the entry. It may run on a
+// worker goroutine, so it reports nothing itself.
+func (sc *deletedScan) describe(inode Inode, source DeletedSource) (DeletedEntry, []scanFault) {
 	entry := DeletedEntry{
 		Inode:  inode.Number,
 		Source: source,
@@ -523,7 +655,11 @@ func (sc *deletedScan) describe(inode Inode, source DeletedSource) DeletedEntry 
 		Times:  inode.Timestamps(),
 	}
 
-	if allocated, err := sc.fs.InodeAllocated(inode.Number); err == nil {
+	var faults []scanFault
+	allocated, err := sc.fs.InodeAllocated(inode.Number)
+	if err != nil {
+		faults = append(faults, sc.inodeBitmapFault(inode.Number, err))
+	} else {
 		entry.Allocated = allocated
 	}
 
@@ -532,40 +668,45 @@ func (sc *deletedScan) describe(inode Inode, source DeletedSource) DeletedEntry 
 	exts, err := sc.fs.InodeExtents(inode, ExtentOptions{OmitSparse: true})
 	if err != nil || len(exts) == 0 {
 		entry.Recoverable = RecoveryNone
-		return entry
+		return entry, faults
 	}
 
 	entry.Extents = exts
-	entry.Recoverable = sc.judgeRecovery(exts)
-	return entry
+	recoverable, fault := sc.judgeRecovery(exts)
+	entry.Recoverable = recoverable
+	if fault != nil {
+		faults = append(faults, *fault)
+	}
+	return entry, faults
 }
 
 // judgeRecovery reports whether a surviving block map still points at blocks
-// that nothing else has claimed.
-func (sc *deletedScan) judgeRecovery(exts []Extent) RecoveryConfidence {
-	reused := false
+// that nothing else has claimed, and the bitmap fault that kept it from
+// checking, if one did.
+func (sc *deletedScan) judgeRecovery(exts []Extent) (RecoveryConfidence, *scanFault) {
 	for _, e := range exts {
 		if e.Sparse() || e.Inline() {
 			continue
 		}
 		for b := uint64(0); b < e.Blocks; b++ {
-			allocated, err := sc.blockAllocated(e.PhysicalBlock + b)
+			block := e.PhysicalBlock + b
+			// A pointer outside the volume is a fact about this inode's map,
+			// not a read that failed: part of the file is not where the map
+			// says, so recovery can only be partial.
+			if !sc.fs.blockInFilesystem(block) {
+				return RecoveryPartial, nil
+			}
+			allocated, err := sc.blockAllocated(block)
 			if err != nil {
-				return RecoveryPartial
+				fault := sc.blockBitmapFault(block, err)
+				return RecoveryPartial, &fault
 			}
 			if allocated {
-				reused = true
-				break
+				return RecoveryPartial, nil
 			}
 		}
-		if reused {
-			break
-		}
 	}
-	if reused {
-		return RecoveryPartial
-	}
-	return RecoveryLikely
+	return RecoveryLikely, nil
 }
 
 // blockAllocated defers to the FS-level bitmap cache, which is shared across

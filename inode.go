@@ -19,9 +19,12 @@ const (
 	// at least one link. The returned Inode carries its Generation.
 	InodeStateInUse
 
-	// InodeStateFree: the bitmap marks the slot free, or the inode has no
-	// links left. The returned Inode is whatever the table holds - a previous
-	// occupant's metadata, or nothing - and must not be read as a live file.
+	// InodeStateFree: the bitmap marks the slot free and the table agrees, or
+	// the inode has no links left. The returned Inode is whatever the table
+	// holds - a previous occupant's metadata, or nothing - and must not be read
+	// as a live file. For a slot past the part of its group's table that was
+	// ever written it is the zero Inode: nothing of this filesystem's lived
+	// there.
 	InodeStateFree
 )
 
@@ -47,31 +50,21 @@ func (s InodeState) String() string {
 // the next orphan's number in i_dtime, so its last member has neither links nor
 // a deletion time, and the kernel (ext4_iget) and e2fsck both treat an inode
 // without links as not live.
+//
+// A slot the bitmap marks free is only reported free once its table entry
+// agrees, because a bitmap alone can be wrong: a table entry that cannot be
+// read leaves the state unreadable rather than taking the bitmap's word for it.
 func (fs *FS) ReadInodeState(inodeNum uint32) (Inode, InodeState, error) {
 	allocated, err := fs.InodeAllocated(inodeNum)
 	if err != nil {
 		return Inode{}, InodeStateUnreadable, err
 	}
-	inode, rerr := fs.ReadInode(inodeNum)
 	if !allocated {
-		// The bitmap settles a free slot. What the table holds there is a past
-		// occupant or nothing at all, so a table that cannot be read changes
-		// nothing about the answer.
-		if rerr != nil {
-			return Inode{}, InodeStateFree, nil
-		}
-		// Unless the slot says otherwise: still linked, never deleted, and in
-		// the part of the table that has been written, so not leftover bytes.
-		// One of the two is wrong, and nothing here says which.
-		if inode.LinksCount > 0 && inode.DtimeRaw == 0 && fs.inodeSlotWritten(inodeNum) {
-			return inode, InodeStateUnreadable, fmt.Errorf(
-				"%w: inode %d is free in the bitmap but linked and not deleted in the table",
-				ErrUnsupportedLayout, inodeNum)
-		}
-		return inode, InodeStateFree, nil
+		return fs.freeSlotState(inodeNum)
 	}
-	if rerr != nil {
-		return Inode{}, InodeStateUnreadable, rerr
+	inode, err := fs.ReadInode(inodeNum)
+	if err != nil {
+		return Inode{}, InodeStateUnreadable, err
 	}
 	if inode.LinksCount == 0 {
 		return inode, InodeStateFree, nil
@@ -79,15 +72,32 @@ func (fs *FS) ReadInodeState(inodeNum uint32) (Inode, InodeState, error) {
 	return inode, InodeStateInUse, nil
 }
 
-// inodeSlotWritten reports whether an inode's slot lies in the part of its
-// group's table that has been initialised. A slot past it holds whatever the
-// disk held before, so it says nothing about the inode.
-func (fs *FS) inodeSlotWritten(inodeNum uint32) bool {
+// freeSlotState settles a slot its group's bitmap marks free.
+func (fs *FS) freeSlotState(inodeNum uint32) (Inode, InodeState, error) {
 	gd, err := fs.group((inodeNum - 1) / fs.sb.InodesPerGroup)
 	if err != nil {
-		return false
+		return Inode{}, InodeStateUnreadable, err
 	}
-	return (inodeNum-1)%fs.sb.InodesPerGroup < fs.usableInodesInGroup(gd)
+	// Past the part of the table ever written, the slot holds whatever the disk
+	// held before, which says nothing about this filesystem: the bitmap settles
+	// it, and those bytes are not worth handing back.
+	if (inodeNum-1)%fs.sb.InodesPerGroup >= fs.usableInodesInGroup(gd) {
+		return Inode{}, InodeStateFree, nil
+	}
+	inode, err := fs.ReadInode(inodeNum)
+	if err != nil {
+		return Inode{}, InodeStateUnreadable, fmt.Errorf(
+			"inode %d is free in the bitmap, but its table entry cannot be read to confirm it: %w",
+			inodeNum, err)
+	}
+	// Still linked and never deleted, in a slot that was written: the bitmap
+	// and the table disagree, and nothing here says which is wrong.
+	if inode.LinksCount > 0 && inode.DtimeRaw == 0 {
+		return inode, InodeStateUnreadable, fmt.Errorf(
+			"%w: inode %d is free in the bitmap but linked and not deleted in the table",
+			ErrUnsupportedLayout, inodeNum)
+	}
+	return inode, InodeStateFree, nil
 }
 
 func (fs *FS) ReadInode(inodeNum uint32) (Inode, error) {

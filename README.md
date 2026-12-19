@@ -208,6 +208,22 @@ A walk can promise more than that, in one of two ways:
 inode (`InodeStateInUse`, with its `Generation`) from a free slot
 (`InodeStateFree`) and from one it cannot judge (`InodeStateUnreadable`).
 `ReadInode` cannot tell these apart, because a free slot reads without error.
+A slot is only reported free once its table entry has been read to confirm it.
+
+The same rule holds outside walks. Whatever a call cannot read and goes on
+without — a directory, an inode, an inode or block bitmap, a journal block, an
+attribute value stored in its own inode — it names in a `WarnDegradedRead`,
+with what it left out because of it. Under `Options.StopOnReadError` (or
+`Options.Strict`) the call returns that as an error instead, so a call that
+returns nil left nothing out. That covers `ListDir` and the other listing
+calls, `ListDirEx` with `WithInodeMetadata`, `File.ReadDir`, `BuildPathIndex`,
+`ScanDeleted`, `DeletedEntries`, `ScanDirSlack`, `Report`, `ReportDeep`,
+`InodeExtents`, `GetXAttrs`, `GetInlineXAttrs`, the journal calls and
+`JournalIndex.BlockCopies`; the `Options.StopOnReadError` documentation lists
+what each stops on. `StopOnReadError` also overrides `Permissive` where
+`Permissive` would step over a damaged directory record or clip an overlapping
+extent. `GetJournalFeatures`, `ScanForOrphanedInodes`, and `Open` when the
+reader's `Stat` fails have no error to return, so they only warn.
 
 Naming an inode:
 
@@ -289,11 +305,11 @@ checksum tails of extent tree and directory blocks. It refuses:
 - regular files, directories and slow symlinks that use block pointers on a
   filesystem with the extents feature. An ext3 volume converted to ext4
   legitimately keeps such inodes, so Strict rejects it;
-- anything a walk would leave out, which otherwise degrades to a warning.
+- anything a call would leave out, which otherwise degrades to a warning.
 
-A failed check returns a `*StrictError`. A walk that stops because it would
-leave something out returns an error naming the path and wrapping the cause
-instead, as `Options.StopOnReadError` does.
+A failed check returns a `*StrictError`. A call that stops because it would
+leave something out returns an error naming what it could not read and
+wrapping the cause instead, as `Options.StopOnReadError` does.
 
 Leaving `Strict` off changes nothing.
 

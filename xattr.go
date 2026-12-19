@@ -113,7 +113,7 @@ func (fs *FS) GetXAttrs(inodeNum uint32) (XAttrList, error) {
 	if err != nil {
 		return result, err
 	}
-	return fs.materializeXAttrs(attrs), nil
+	return fs.materializeXAttrs(attrs)
 }
 
 // xattrBlockHeaderSize is the fixed header of an external attribute block.
@@ -199,12 +199,16 @@ func (fs *FS) GetInlineXAttrs(inode *Inode) (XAttrList, error) {
 	if err != nil {
 		return result, err
 	}
-	return fs.materializeXAttrs(attrs), nil
+	return fs.materializeXAttrs(attrs)
 }
 
 // materializeXAttrs converts stored attributes to the public form, fetching any
 // value that lives in its own inode.
-func (fs *FS) materializeXAttrs(attrs []inodeXAttr) XAttrList {
+//
+// A value inode it cannot read leaves that attribute with an empty value and a
+// warning, or under StopOnReadError ends the call: an empty value would
+// otherwise read as an attribute that was set to nothing.
+func (fs *FS) materializeXAttrs(attrs []inodeXAttr) (XAttrList, error) {
 	var result XAttrList
 	for _, a := range attrs {
 		// system.data is the inline-data overflow, not a user-visible attribute.
@@ -217,6 +221,9 @@ func (fs *FS) materializeXAttrs(attrs []inodeXAttr) XAttrList {
 			// following it, the attribute reads back empty.
 			v, err := fs.readXAttrValueInode(a.inum)
 			if err != nil {
+				if fs.stopOnReadError() {
+					return XAttrList{}, fmt.Errorf("xattr %q value inode %d: %w", a.name, a.inum, err)
+				}
 				fs.warn(WarnDegradedRead, "EA_INODE",
 					fmt.Sprintf("xattr %q value inode %d unreadable: %v", a.name, a.inum, err))
 			} else {
@@ -229,7 +236,7 @@ func (fs *FS) materializeXAttrs(attrs []inodeXAttr) XAttrList {
 		}
 		result.Attrs = append(result.Attrs, XAttr{Name: name, Value: value})
 	}
-	return result
+	return result, nil
 }
 
 // readXAttrValueInode reads an attribute value stored in its own inode.

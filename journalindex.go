@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 )
 
 // The journal index.
@@ -107,6 +108,14 @@ func (fs *FS) BuildJournalIndexContext(ctx context.Context) (*JournalIndex, erro
 		}
 		for _, tag := range txs[i].Tags {
 			if tag.JournalBlock >= uint64(len(blocks)) {
+				// The descriptor names a copy the journal's own block map does
+				// not reach, so the log holds a copy nobody can locate.
+				pastEnd := fmt.Errorf("%w: journal block %d is past the journal's %d blocks",
+					ErrUnsupportedLayout, tag.JournalBlock, len(blocks))
+				if err := fs.readFault(journalCopyName(tag.FSBlock, tag.JournalBlock),
+					"it is not indexed", pastEnd); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			ix.byBlock[tag.FSBlock] = append(ix.byBlock[tag.FSBlock], journalCopy{
@@ -155,8 +164,10 @@ func (ix *JournalIndex) CopyCount(fsBlock uint64) int { return len(ix.byBlock[fs
 // small, so there is no Context form - the walk that was worth interrupting
 // already happened at BuildJournalIndex.
 //
-// A copy whose block cannot be read is skipped rather than failing the call, on
-// the same grounds the walk uses: the copies that survive are still evidence.
+// A copy whose block cannot be read is left out, with a WarnDegradedRead naming
+// it, on the same grounds the walk uses: the copies that survive are still
+// evidence. Under Options.StopOnReadError it is an error instead, so that
+// fewer copies never reads the same as a block journalled fewer times.
 func (ix *JournalIndex) BlockCopies(fsBlock uint64) ([][]byte, error) {
 	entries := ix.byBlock[fsBlock]
 	if len(entries) == 0 {
@@ -166,6 +177,10 @@ func (ix *JournalIndex) BlockCopies(fsBlock uint64) ([][]byte, error) {
 	for _, c := range entries {
 		data, err := ix.fs.readBlock(ix.blocks[c.journalBlock])
 		if err != nil {
+			if err := ix.fs.readFault(journalCopyName(fsBlock, c.journalBlock),
+				"it is left out of the copies returned", err); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if c.escaped && len(data) >= 4 {
@@ -177,6 +192,12 @@ func (ix *JournalIndex) BlockCopies(fsBlock uint64) ([][]byte, error) {
 		copies = append(copies, data)
 	}
 	return copies, nil
+}
+
+// journalCopyName names one journalled copy of a filesystem block in a warning
+// or an error.
+func journalCopyName(fsBlock, journalBlock uint64) string {
+	return fmt.Sprintf("the journal copy of block %d (journal block %d)", fsBlock, journalBlock)
 }
 
 // InodeVersions returns prior on-disk states of an inode, recovered from

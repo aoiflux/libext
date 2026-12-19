@@ -118,7 +118,10 @@ func TestGetInlineXAttrsSkipsInlineDataAttribute(t *testing.T) {
 		{index: xattrNamespaceUser, name: "keep", value: []byte("yes")},
 	}
 
-	list := fs.materializeXAttrs(attrs)
+	list, err := fs.materializeXAttrs(attrs)
+	if err != nil {
+		t.Fatalf("materializeXAttrs: %v", err)
+	}
 	if list.Len() != 1 {
 		t.Fatalf("got %d attributes, want 1: %+v", list.Len(), list.Attrs)
 	}

@@ -490,7 +490,9 @@ func (fs *FS) normalizeExtents(runs []Extent, blockCount uint64, opts ExtentOpti
 			overlap := cursor - r.LogicalBlock
 			detail := fmt.Sprintf("extent at logical block %d overlaps the previous run by %d blocks",
 				r.LogicalBlock, overlap)
-			if !fs.opts.Permissive {
+			// Clipping drops the overlapping blocks from this run, so it is a
+			// partial read: StopOnReadError overrides Permissive here.
+			if !fs.opts.Permissive || fs.stopOnReadError() {
 				return nil, fmt.Errorf("%w: %s", ErrUnsupportedLayout, detail)
 			}
 			fs.warn(WarnDegradedRead, "", detail+"; clipped")

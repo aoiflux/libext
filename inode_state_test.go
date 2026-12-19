@@ -124,9 +124,11 @@ func TestReadInodeStateUnreadable(t *testing.T) {
 		if _, state, err := fs.ReadInodeState(nestedNotes); state != InodeStateUnreadable || err == nil {
 			t.Errorf("allocated slot: state = %s, %v; want unreadable with the read error", state, err)
 		}
-		// The bitmap alone settles a free slot, whatever the table holds.
-		if _, state, err := fs.ReadInodeState(stateNeverUsed); state != InodeStateFree || err != nil {
-			t.Errorf("free slot: state = %s, %v; want free", state, err)
+		// A free bit is not the whole answer: only the table entry can show that
+		// nothing still claims the slot, so a free slot it cannot read is
+		// unreadable too.
+		if _, state, err := fs.ReadInodeState(stateNeverUsed); state != InodeStateUnreadable || err == nil {
+			t.Errorf("free slot: state = %s, %v; want unreadable with the read error", state, err)
 		}
 	})
 }

@@ -297,6 +297,11 @@ func (fs *FS) ListJournalTransactionsContext(ctx context.Context) ([]JournalTran
 
 		data, err := fs.readBlock(blocks[i])
 		if err != nil {
+			// An unread block may be the descriptor or commit of a transaction,
+			// which then goes missing from the list.
+			if fs.stopOnReadError() {
+				return nil, fmt.Errorf("journal block %d: %w", i, err)
+			}
 			fs.warn(WarnDegradedRead, "journal",
 				fmt.Sprintf("journal block %d unreadable: %v", i, err))
 			continue
@@ -502,6 +507,10 @@ func (fs *FS) DescribeJournalStatus() (string, error) {
 }
 
 // GetJournalFeatures returns journal-related features.
+//
+// The journal_* keys come from the journal's superblock. When the volume has
+// an internal journal whose superblock cannot be read they are absent, and a
+// WarnDegradedRead says why: the map has no error to carry it.
 func (fs *FS) GetJournalFeatures() map[string]bool {
 	features := map[string]bool{
 		"has_journal":    fs.sb.FeatureCompat&CompatHasJournal != 0,
@@ -510,13 +519,20 @@ func (fs *FS) GetJournalFeatures() map[string]bool {
 
 	// The journal's own feature flags live in its superblock, not the
 	// filesystem's; reading them from the filesystem reports the wrong thing.
-	if jsb, err := fs.JournalSuperblock(); err == nil {
-		features["journal_async_commit"] = jsb.IncompatFeatures&journalIncompatAsyncCommit != 0
-		features["journal_revoke"] = jsb.IncompatFeatures&journalIncompatRevoke != 0
-		features["journal_checksum_v2"] = jsb.IncompatFeatures&journalIncompatCSumV2 != 0
-		features["journal_checksum_v3"] = jsb.IncompatFeatures&journalIncompatCSumV3 != 0
-		features["journal_64bit"] = jsb.Has64BitTags()
-		features["journal_fast_commit"] = jsb.HasFastCommit()
+	jsb, err := fs.JournalSuperblock()
+	if err != nil {
+		// A volume without an internal journal has no journal superblock to
+		// read; that absence is a fact, not a fault.
+		if features["has_journal"] && fs.sb.JournalInode != 0 {
+			fs.warnUnread("the journal superblock", "the journal_* features are not reported", err)
+		}
+		return features
 	}
+	features["journal_async_commit"] = jsb.IncompatFeatures&journalIncompatAsyncCommit != 0
+	features["journal_revoke"] = jsb.IncompatFeatures&journalIncompatRevoke != 0
+	features["journal_checksum_v2"] = jsb.IncompatFeatures&journalIncompatCSumV2 != 0
+	features["journal_checksum_v3"] = jsb.IncompatFeatures&journalIncompatCSumV3 != 0
+	features["journal_64bit"] = jsb.Has64BitTags()
+	features["journal_fast_commit"] = jsb.HasFastCommit()
 	return features
 }

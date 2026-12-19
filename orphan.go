@@ -62,12 +62,19 @@ func (fs *FS) orphanInodesWithSource(ctx context.Context) ([]uint32, []DeletedSo
 		return nil, nil, err
 	}
 
-	for _, num := range fs.legacyOrphanChain(ctx) {
+	chain, err := fs.legacyOrphanChain(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, num := range chain {
 		add(num, DeletedSourceOrphanList)
 	}
 
 	fileOrphans, err := fs.orphanFileInodes()
 	if err != nil {
+		if fs.stopOnReadError() {
+			return nil, nil, err
+		}
 		// The orphan file being unreadable should not suppress the chain.
 		fs.warn(WarnDegradedRead, "orphan_file", err.Error())
 	}
@@ -82,7 +89,11 @@ func (fs *FS) orphanInodesWithSource(ctx context.Context) ([]uint32, []DeletedSo
 //
 // The link is stored in each orphan's i_dtime field, which is why a member of
 // this list has no usable deletion time.
-func (fs *FS) legacyOrphanChain(ctx context.Context) []uint32 {
+//
+// A link it cannot follow - out of range, or an inode it cannot read - hides
+// the rest of the chain, so under StopOnReadError it is an error. A link back
+// into the chain is only warned about: every member has been listed by then.
+func (fs *FS) legacyOrphanChain(ctx context.Context) ([]uint32, error) {
 	var (
 		out  []uint32
 		seen = make(map[uint32]bool)
@@ -96,7 +107,16 @@ func (fs *FS) legacyOrphanChain(ctx context.Context) []uint32 {
 		if ctx.Err() != nil {
 			break
 		}
-		if num > fs.sb.InodesCount || seen[num] {
+		if seen[num] {
+			fs.warn(WarnDegradedRead, "orphan_list",
+				fmt.Sprintf("orphan chain loops back to inode %d", num))
+			break
+		}
+		if num > fs.sb.InodesCount {
+			if fs.stopOnReadError() {
+				return nil, fmt.Errorf("%w: orphan chain broken at inode %d, past the %d inodes",
+					ErrUnsupportedLayout, num, fs.sb.InodesCount)
+			}
 			fs.warn(WarnDegradedRead, "orphan_list",
 				fmt.Sprintf("orphan chain broken at inode %d", num))
 			break
@@ -106,13 +126,16 @@ func (fs *FS) legacyOrphanChain(ctx context.Context) []uint32 {
 
 		inode, err := fs.ReadInode(num)
 		if err != nil {
+			if fs.stopOnReadError() {
+				return nil, fmt.Errorf("orphan chain unreadable at inode %d: %w", num, err)
+			}
 			fs.warn(WarnDegradedRead, "orphan_list",
 				fmt.Sprintf("orphan chain unreadable at inode %d: %v", num, err))
 			break
 		}
 		num = inode.DtimeRaw
 	}
-	return out
+	return out, nil
 }
 
 // OrphanFileInode returns the inode backing the ext4 orphan file, or 0 when the

@@ -29,6 +29,10 @@ type Options struct {
 	// stopping at the first one. Use it for damaged or exotic images where a
 	// partial answer beats no answer. Offsets reported for an image opened
 	// permissively may be wrong; check Warnings.
+	//
+	// What Permissive steps over is left out, so with StopOnReadError set it no
+	// longer steps over a damaged directory record or clips an overlapping
+	// extent: those become errors again.
 	Permissive bool
 
 	// VerifyChecksums promotes a metadata checksum mismatch from a diagnostic
@@ -52,39 +56,59 @@ type Options struct {
 	//     rather than extents or inline data on a filesystem with the extents
 	//     feature. A filesystem converted from ext3 legitimately keeps such
 	//     inodes, so Strict rejects it
-	//   - anything a walk would otherwise leave out, which outside Strict and
-	//     StopOnReadError is a warning the walk carries on past
+	//   - anything a call would otherwise leave out, which outside Strict and
+	//     StopOnReadError is a warning the call carries on past; StopOnReadError
+	//     lists them
 	//
 	// A failed check returns a *StrictError, which wraps ErrStrict, and
-	// ErrChecksumMismatch as well when the check is a checksum. A walk that
-	// stops on an omission instead returns an error naming the path and
-	// wrapping the cause, as StopOnReadError describes; it is a *StrictError
-	// only when the cause is. Strict changes nothing for a caller that does
-	// not set it. It is meant for verifying images, not for recovering data
-	// from damaged ones: leave it off for that.
+	// ErrChecksumMismatch as well when the check is a checksum. A call that
+	// stops on an omission instead returns an error naming what it could not
+	// read and wrapping the cause, as StopOnReadError describes; it is a
+	// *StrictError only when the cause is. Strict changes nothing for a caller
+	// that does not set it. It is meant for verifying images, not for
+	// recovering data from damaged ones: leave it off for that.
 	Strict bool
 
-	// StopOnReadError makes every walk on the volume - WalkDir and its
-	// variants - fail rather than leave anything out. A walk that returns nil
-	// with it set delivered every live entry beneath its start. It stops on:
+	// StopOnReadError makes a call fail rather than leave out something it
+	// could not read. Without it, each call below records a WarnDegradedRead
+	// naming what it left out and why, and goes on: what survives is still
+	// evidence. With it, the call returns an error naming that and wrapping the
+	// cause instead. A call that returns nil with it set left nothing out.
+	//
+	// Every walk on the volume - WalkDir and its variants - stops on:
 	//
 	//   - a directory that cannot be listed, or only in part: a malformed
 	//     record, including one Permissive steps over
 	//   - an entry whose inode cannot be read
 	//   - a directory nested past the walk's cap of 4096 levels
 	//
-	// and returns an error naming the path and wrapping the cause. A directory
-	// reached a second time is not among them: its contents were walked the
-	// first time, so nothing is missing.
+	// A directory reached a second time is not among them: its contents were
+	// walked the first time, so nothing is missing. WalkOptions.OnSkip hands
+	// each omission to a callback as well, and WalkOptions.StopOnReadError asks
+	// the same of a single walk.
 	//
-	// By default each of these is reported and the walk goes on - an entry's
-	// own record is real evidence whether or not what it points at survives -
-	// with a WarnDegradedRead naming the inode, the path and the error, which
-	// is what BuildPathIndex does over the same listing call.
-	// WalkOptions.OnSkip hands each one to a callback as well, and
-	// WalkOptions.StopOnReadError asks the same of a single walk.
+	// The other calls that stop, and on what:
 	//
-	// Options.Strict stops either way: a walk verifying an image must not pass
+	//   - ListDir and every call that lists a directory: a damaged record
+	//     Permissive would step over
+	//   - ListDirEx with WithInodeMetadata, and File.ReadDir: an entry's inode
+	//   - BuildPathIndex: a directory, an entry's inode, or nesting past the cap
+	//   - ScanDeleted and DeletedEntries: a directory's slack, inodes in the
+	//     table, the orphan chain or orphan file, an inode or block bitmap, and
+	//     groups whose descriptors Permissive could not load at Open
+	//   - ScanDirSlack: a live record needed to check recovered ones
+	//   - Report and ReportDeep: an inode, or a file's block map
+	//   - InodeExtents and every read of a file: an overlapping extent
+	//     Permissive would clip
+	//   - GetXAttrs and GetInlineXAttrs: a value stored in its own inode
+	//   - ListJournalTransactions, FastCommitOps, BuildJournalIndex and
+	//     JournalIndex.BlockCopies: a journal block, a journalled copy, or a
+	//     fast-commit area that does not fit the journal
+	//
+	// GetJournalFeatures, ScanForOrphanedInodes, and Open when the reader's
+	// Stat fails have no error to return for it, so they only warn.
+	//
+	// Options.Strict stops either way: a call verifying an image must not pass
 	// over what it could not read. libfat and libxfat carry the same field, in
 	// their WalkOptions, with the same default.
 	StopOnReadError bool
@@ -167,25 +191,30 @@ func (w Warning) String() string {
 	return fmt.Sprintf("%s: %s: %s", w.Code, w.Feature, w.Detail)
 }
 
-// probeReaderSize determines the readable extent of r.
+// probeReaderSize determines the readable extent of r, or 0 when r does not
+// say. The error is a Stat that failed, as opposed to one r does not offer:
+// both leave the size unknown, but only the first is worth telling anyone.
 //
 // Size is checked before Stat deliberately: io.SectionReader is the shape used
 // when a volume is presented as a slice of a larger image, and it exposes Size
 // but not Stat. Probing Stat alone left every SectionReader-backed volume with
 // an image size of 0, which disabled bounds checking entirely.
-func probeReaderSize(r io.ReaderAt) uint64 {
+func probeReaderSize(r io.ReaderAt) (uint64, error) {
 	if sr, ok := r.(interface{ Size() int64 }); ok {
 		if n := sr.Size(); n > 0 {
-			return uint64(n)
+			return uint64(n), nil
 		}
 	}
 	if st, ok := r.(interface {
 		Stat() (iofs.FileInfo, error)
 	}); ok {
 		info, err := st.Stat()
-		if err == nil && !info.IsDir() && info.Size() > 0 {
-			return uint64(info.Size())
+		if err != nil {
+			return 0, err
+		}
+		if !info.IsDir() && info.Size() > 0 {
+			return uint64(info.Size()), nil
 		}
 	}
-	return 0
+	return 0, nil
 }

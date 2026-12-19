@@ -9,7 +9,11 @@
 # Usage:
 #   ./apidiff.sh [baseline-ref]        # default: HEAD
 #
-# Exit status is 1 when an incompatible change is found, so CI can gate on it.
+# Exit status is 0 only when the comparison ran and found nothing
+# incompatible. It is 1 when it found an incompatible change, and also when it
+# could not run at all - go or apidiff missing, the baseline not exportable,
+# either tree failing to load - because a check that did not run has not
+# passed. CI can gate on it.
 #
 # apidiff classifies changes for us:
 #   "Incompatible changes" — removals and signature changes; these break callers
@@ -30,57 +34,76 @@ set -uo pipefail
 BASE="${1:-HEAD}"
 PKG="github.com/aoiflux/libext"
 RELEASE_VERSION_BUMP='^- LibraryVersion: value changed from "[^"]*" to "[^"]*"$'
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-command -v go >/dev/null || { echo "missing go" >&2; exit 1; }
+fail() {
+	echo "$*" >&2
+	exit 1
+}
+
+REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd) || fail "could not find the repository root"
+
+command -v go >/dev/null || fail "missing go"
 
 if ! command -v apidiff >/dev/null; then
 	echo "installing apidiff..." >&2
-	go install golang.org/x/exp/cmd/apidiff@latest || {
-		echo "could not install apidiff; skipping" >&2
-		exit 0
-	}
-	export PATH="$PATH:$(go env GOPATH)/bin"
+	go install golang.org/x/exp/cmd/apidiff@latest || fail "could not install apidiff"
+	# go install writes to GOBIN when that is set, and to the first GOPATH
+	# entry's bin directory otherwise.
+	gobin=$(go env GOBIN) || fail "could not read GOBIN"
+	gopath=$(go env GOPATH) || fail "could not read GOPATH"
+	PATH="$PATH:${gobin:-${gopath%%:*}/bin}"
+	command -v apidiff >/dev/null || fail "apidiff was installed but is not on PATH"
 fi
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || fail "could not create a scratch directory"
 trap 'rm -rf "$WORK"' EXIT
 
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || fail "could not enter $REPO_ROOT"
 
 # Export the baseline tree into a scratch worktree so the working copy is left
 # untouched — this script must never modify the repository it inspects.
-git archive "$BASE" | (mkdir -p "$WORK/base" && tar -x -C "$WORK/base") || {
-	echo "could not export $BASE" >&2
-	exit 1
-}
+git archive "$BASE" | (mkdir -p "$WORK/base" && tar -x -C "$WORK/base") ||
+	fail "could not export $BASE"
 
 echo "baseline: $BASE"
 # Read the baseline from inside the exported tree. apidiff resolves a directory
 # argument against the module of the current directory, so pointing it at the
 # export from here reports it as outside the main module.
-(cd "$WORK/base" && apidiff -w "$WORK/old.api" .) || {
-	echo "could not read baseline API" >&2
-	exit 1
-}
+(cd "$WORK/base" && apidiff -w "$WORK/old.api" .) || fail "could not read baseline API"
 
-OUT=$(apidiff "$WORK/old.api" . 2>&1)
+# apidiff exits 0 whatever it finds and non-zero only when it cannot load a
+# package, so its status says whether a comparison happened at all. Without
+# this check a tree that does not compile reads as one with no changes.
+OUT=$(apidiff "$WORK/old.api" . 2>&1) || {
+	echo "$OUT" >&2
+	fail "could not read the working tree's API"
+}
 echo "$OUT"
 
-# The items of the "Incompatible changes:" section, which runs until the next
-# section header, less the release's own version bump.
-INCOMPATIBLE=$(awk '/^Incompatible changes:$/ { listing = 1; next }
-	                 /^[^-].*:$/ { listing = 0 }
-	                 listing && /^- / { print }' <<<"$OUT" |
-	grep -Ev "$RELEASE_VERSION_BUMP")
+# -incompatible lists the breaking changes alone, one per line. Every line but
+# the release's own version bump counts - including one in a shape this script
+# does not recognise, which must fail the check rather than slip past it.
+BREAKS=$(apidiff -incompatible "$WORK/old.api" . 2>&1) || {
+	echo "$BREAKS" >&2
+	fail "could not list the incompatible changes"
+}
+counted=0
+version_bump=0
+while IFS= read -r line; do
+	[ -n "$line" ] || continue
+	if [[ $line =~ $RELEASE_VERSION_BUMP ]]; then
+		version_bump=1
+		continue
+	fi
+	counted=$((counted + 1))
+done <<<"$BREAKS"
 
-if [ -n "$INCOMPATIBLE" ]; then
+if [ "$counted" -gt 0 ]; then
 	echo
-	echo "FAIL: the exported surface changed incompatibly against $BASE" >&2
-	exit 1
+	fail "FAIL: the exported surface changed incompatibly against $BASE"
 fi
 
-if grep -Eq "$RELEASE_VERSION_BUMP" <<<"$OUT"; then
+if [ "$version_bump" -eq 1 ]; then
 	echo
 	echo "note: the LibraryVersion value change is the release's version bump and is not counted"
 fi

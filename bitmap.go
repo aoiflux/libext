@@ -1,6 +1,9 @@
 package libext
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // Allocation bitmaps.
 //
@@ -171,16 +174,15 @@ func (fs *FS) InodeAllocated(inodeNum uint32) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return bitTest(bitmap, uint64(index)), nil
+	return bitTest(bitmap, uint64(index), "inode", group)
 }
 
 // BlockAllocated reports whether a block is marked in use.
 func (fs *FS) BlockAllocated(block uint64) (bool, error) {
-	first := uint64(fs.sb.FirstDataBlock)
-	if block < first || (fs.sb.BlocksCount != 0 && block >= fs.sb.BlocksCount) {
+	if !fs.blockInFilesystem(block) {
 		return false, fmt.Errorf("%w: block %d outside the filesystem", ErrUnsupportedLayout, block)
 	}
-	rel := block - first
+	rel := block - uint64(fs.sb.FirstDataBlock)
 	group := uint32(rel / uint64(fs.sb.BlocksPerGroup))
 	index := rel % uint64(fs.sb.BlocksPerGroup)
 
@@ -188,16 +190,28 @@ func (fs *FS) BlockAllocated(block uint64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return bitTest(bitmap, index), nil
+	return bitTest(bitmap, index, "block", group)
+}
+
+// blockInFilesystem reports whether a block number lies inside the filesystem,
+// so has an allocation bit at all.
+func (fs *FS) blockInFilesystem(block uint64) bool {
+	return block >= uint64(fs.sb.FirstDataBlock) && (fs.sb.BlocksCount == 0 || block < fs.sb.BlocksCount)
 }
 
 // bitTest reads bit n of a little-endian allocation bitmap.
-func bitTest(bitmap []byte, n uint64) bool {
-	byteIdx := n / 8
+//
+// A bitmap is at most one block, which holds 8 x BlockSize bits; ext4 refuses a
+// superblock that puts more inodes or blocks than that in a group, but libext
+// opens one. A bit past the end is not recorded anywhere, so asking for it is
+// an error rather than a "free" nobody wrote.
+func bitTest(bitmap []byte, n uint64, kind string, group uint32) (bool, error) {
+	byteIdx := n / bitsPerByte
 	if byteIdx >= uint64(len(bitmap)) {
-		return false
+		return false, fmt.Errorf("%w: bit %d is past the end of group %d's %s bitmap, which holds %d",
+			ErrUnsupportedLayout, n, group, kind, len(bitmap)*bitsPerByte)
 	}
-	return bitmap[byteIdx]&(1<<(n%8)) != 0
+	return bitmap[byteIdx]&(1<<(n%bitsPerByte)) != 0, nil
 }
 
 // usableInodesInGroup is the number of inode table entries worth examining: the
@@ -211,4 +225,22 @@ func (fs *FS) usableInodesInGroup(gd GroupDescriptor) uint32 {
 		return 0
 	}
 	return fs.sb.InodesPerGroup - gd.ItableUnused
+}
+
+// unwrittenSlotMismatch reports whether err, from reading inodeNum, is a
+// checksum mismatch in the part of the inode table its group descriptor marks
+// never written. Nothing ever set such a slot's checksum and the kernel never
+// reads one, so the mismatch is expected and leaves out nothing the filesystem
+// holds: a pass that reads the whole table must not count it as a fault, or
+// VerifyChecksums fails a healthy volume. Any other failure there is still a
+// read that failed.
+func (fs *FS) unwrittenSlotMismatch(inodeNum uint32, err error) bool {
+	if inodeNum == 0 || fs.sb.InodesPerGroup == 0 || !errors.Is(err, ErrChecksumMismatch) {
+		return false
+	}
+	group := (inodeNum - 1) / fs.sb.InodesPerGroup
+	if group >= uint32(len(fs.groups)) {
+		return false
+	}
+	return (inodeNum-1)%fs.sb.InodesPerGroup >= fs.usableInodesInGroup(fs.groups[group])
 }

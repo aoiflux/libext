@@ -36,6 +36,12 @@ type FS struct {
 	kind      FSKind
 	groups    []GroupDescriptor
 
+	// groupsLost is why Permissive kept fewer groups than the superblock
+	// counts: the read of the first descriptor it could not load. A pass over
+	// every group reports it, since the inodes of the groups after it are
+	// beyond reach.
+	groupsLost error
+
 	// closed is atomic because Close may run while reads are in flight; every
 	// read consults it, so a plain bool would be a data race on every image.
 	closed atomic.Bool
@@ -133,6 +139,58 @@ func (fs *FS) warn(code WarningCode, feature, detail string) {
 	default:
 		fs.warnings = append(fs.warnings, Warning{Code: code, Feature: feature, Detail: detail})
 	}
+}
+
+// stopOnReadError reports whether something a call cannot read must end the
+// call with an error, rather than be left out with a WarnDegradedRead while the
+// call carries on. Options.StopOnReadError asks for that; Options.Strict
+// verifies an image, so it must not pass over what it could not read either.
+func (fs *FS) stopOnReadError() bool {
+	return fs.opts.StopOnReadError || fs.opts.Strict
+}
+
+// readFault handles something a call could not read. Under StopOnReadError it
+// is the call's error, naming what was not read. Otherwise a WarnDegradedRead
+// records it and what the call leaves out because of it, and the call goes on.
+func (fs *FS) readFault(what, consequence string, err error) error {
+	if fs.stopOnReadError() {
+		return fmt.Errorf("%s: %w", what, err)
+	}
+	fs.warnUnread(what, consequence, err)
+	return nil
+}
+
+// warnUnread records something a call could not read, and what it leaves out
+// because of it. It is readFault's warning, for a call that has already
+// stopped at the first fault under StopOnReadError, or that has no error to
+// return.
+func (fs *FS) warnUnread(what, consequence string, err error) {
+	fs.warn(WarnDegradedRead, "", fmt.Sprintf("%s cannot be read (%v); %s", what, err, consequence))
+}
+
+// unreadableInodes tallies the inodes a pass over the inode table could not
+// read, so a damaged table block - several inodes at once - costs one warning
+// rather than one per inode.
+type unreadableInodes struct {
+	count int
+	first uint32
+	err   error // the first inode's
+}
+
+func (u *unreadableInodes) add(inodeNum uint32, err error) {
+	if u.count == 0 {
+		u.first, u.err = inodeNum, err
+	}
+	u.count++
+}
+
+// what names the tally for a warning or an error; scope says where the pass
+// looked, as in "in group 3".
+func (u *unreadableInodes) what(scope string) string {
+	if u.count == 1 {
+		return fmt.Sprintf("inode %d", u.first)
+	}
+	return fmt.Sprintf("%d inodes %s (inode %d first)", u.count, scope, u.first)
 }
 
 func (fs *FS) GroupDescriptors() []GroupDescriptor {

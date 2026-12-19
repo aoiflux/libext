@@ -93,6 +93,16 @@ func (fs *FS) FastCommitOps() ([]FastCommitOp, error) {
 	}
 	fcCount := int(jsb.FastCommitBlocks)
 	if fcCount > len(blocks) {
+		// The kernel refuses such a journal: the area it claims cannot fit, so
+		// where it starts is unknown. The whole journal is read as the area
+		// rather than nothing, but not without saying so.
+		misfit := fmt.Errorf("%w: journal superblock claims %d fast commit blocks but the journal holds %d",
+			ErrUnsupportedLayout, fcCount, len(blocks))
+		if fs.stopOnReadError() {
+			return nil, misfit
+		}
+		fs.warn(WarnDegradedRead, "fast_commit", fmt.Sprintf(
+			"%v; reading the whole journal as fast commit records", misfit))
 		fcCount = len(blocks)
 	}
 	start := len(blocks) - fcCount
@@ -101,6 +111,9 @@ func (fs *FS) FastCommitOps() ([]FastCommitOp, error) {
 	for i := start; i < len(blocks); i++ {
 		data, err := fs.readBlock(blocks[i])
 		if err != nil {
+			if fs.stopOnReadError() {
+				return nil, fmt.Errorf("fast commit block %d: %w", i, err)
+			}
 			fs.warn(WarnDegradedRead, "fast_commit",
 				fmt.Sprintf("fast commit block %d unreadable: %v", i, err))
 			continue

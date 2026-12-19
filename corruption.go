@@ -274,10 +274,11 @@ func (fs *FS) hasCircularRef(inodeNum uint32, visited map[uint32]bool, depth int
 // ScanForOrphanedInodes identifies inodes with link count > 0 but no directory
 // references.
 //
-// Deprecated: this function has never returned results — it walks the inode
-// table but never records a candidate, so it always returns nil. It is retained
-// only for source compatibility. Use the deleted-inode enumeration API instead
-// once available.
+// Deprecated: it returns the inode numbers ScanDeleted finds in the inode table
+// and the orphan lists, up to maxInodesToCheck of them, and has no error to
+// return. A scan that ends early - on a read fault under StopOnReadError, say -
+// leaves a WarnDegradedRead saying the list is incomplete. Retained only for
+// source compatibility; use ScanDeleted or DeletedEntriesWithOptions.
 func (fs *FS) ScanForOrphanedInodes(maxInodesToCheck int) []uint32 {
 	opts := DeletedScanOptions{
 		SkipDirSlack: true,
@@ -285,10 +286,15 @@ func (fs *FS) ScanForOrphanedInodes(maxInodesToCheck int) []uint32 {
 	}
 
 	var orphans []uint32
-	_ = fs.ScanDeleted(opts, func(e DeletedEntry) error {
+	err := fs.ScanDeleted(opts, func(e DeletedEntry) error {
 		orphans = append(orphans, e.Inode)
 		return nil
 	})
+	if err != nil {
+		fs.warn(WarnDegradedRead, "", fmt.Sprintf(
+			"ScanForOrphanedInodes: the scan ended early (%v); the %d inodes returned are incomplete",
+			err, len(orphans)))
+	}
 	return orphans
 }
 

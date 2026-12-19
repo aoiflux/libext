@@ -108,14 +108,21 @@ func openWithOptions(r io.ReaderAt, opts Options, probe bool) (*FS, error) {
 	if r == nil {
 		return nil, fmt.Errorf("reader is nil")
 	}
+	var probeErr error
 	if opts.ImageSize == 0 && probe {
-		opts.ImageSize = probeReaderSize(r)
+		opts.ImageSize, probeErr = probeReaderSize(r)
 	}
 	if opts.Strict {
 		opts.VerifyChecksums = true
 	}
 
 	fs := &FS{r: r, imageSize: opts.ImageSize, opts: opts}
+	if probeErr != nil {
+		// Not an error even under StopOnReadError: nothing is left out, the
+		// reads simply go unchecked against the image's end.
+		fs.warn(WarnDegradedRead, "", fmt.Sprintf(
+			"the image size could not be read (%v); reads are not bounds-checked", probeErr))
+	}
 	if err := fs.loadSuperblock(); err != nil {
 		return nil, err
 	}

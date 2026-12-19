@@ -248,6 +248,10 @@ func (fs *FS) ReportWithOptionsContext(ctx context.Context, name string, opts Re
 		if err != nil {
 			return EXTReport{}, err
 		}
+		// Inodes it cannot read are tallied into one warning rather than one
+		// each: a damaged table block takes a run of them at once, and the
+		// volume's warning list is capped.
+		var unreadable unreadableInodes
 		for inodeNum := uint32(1); inodeNum <= fs.sb.InodesCount; inodeNum++ {
 			// Paced as elsewhere, and tested before the counter advances so an
 			// already-cancelled context is caught on the first inode.
@@ -258,6 +262,13 @@ func (fs *FS) ReportWithOptionsContext(ctx context.Context, name string, opts Re
 			}
 			inode, err := fs.ReadInode(inodeNum)
 			if err != nil {
+				if fs.unwrittenSlotMismatch(inodeNum, err) {
+					continue
+				}
+				if fs.stopOnReadError() {
+					return EXTReport{}, fmt.Errorf("inode %d: %w", inodeNum, err)
+				}
+				unreadable.add(inodeNum, err)
 				continue
 			}
 			if !inodeInterestingForReport(inode) {
@@ -269,6 +280,9 @@ func (fs *FS) ReportWithOptionsContext(ctx context.Context, name string, opts Re
 			// discard the report; the entry is kept with no fragments.
 			fragments, err := fs.inodeFragments(inode, opts.IncludeUnwritten)
 			if err != nil {
+				if fs.stopOnReadError() {
+					return EXTReport{}, fmt.Errorf("inode %d block map: %w", inodeNum, err)
+				}
 				fs.warn(WarnDegradedRead, "", fmt.Sprintf(
 					"inode %d block map is unreadable (%v); reported without fragments", inodeNum, err))
 				fragments = nil
@@ -291,6 +305,9 @@ func (fs *FS) ReportWithOptionsContext(ctx context.Context, name string, opts Re
 				Fragments:    fragments,
 			})
 		}
+		if unreadable.count > 0 {
+			fs.warnUnread(unreadable.what("in the inode table"), "the report does not include them", unreadable.err)
+		}
 		return report, nil
 	}
 
@@ -312,6 +329,9 @@ func (fs *FS) ReportWithOptionsContext(ctx context.Context, name string, opts Re
 
 		fragments, err := fs.inodeFragments(inode, opts.IncludeUnwritten)
 		if err != nil {
+			if fs.stopOnReadError() {
+				return fmt.Errorf("block map for %s: %w", p, err)
+			}
 			fs.warn(WarnDegradedRead, "", fmt.Sprintf(
 				"block map for %s is unreadable (%v); reported without fragments", p, err))
 			fragments = nil

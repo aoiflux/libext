@@ -42,6 +42,7 @@ func (fs *FS) loadGroupDescriptors() error {
 			if fs.opts.Permissive && len(groups) > 0 {
 				fs.warn(WarnTruncatedImage, "", fmt.Sprintf(
 					"group descriptor %d of %d is unreadable: %v", i, fs.sb.GroupsCount, err))
+				fs.groupsLost = fmt.Errorf("read group descriptor %d: %w", i, err)
 				break
 			}
 			return fmt.Errorf("read group descriptor %d: %w", i, err)
